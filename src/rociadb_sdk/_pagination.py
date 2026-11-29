@@ -1,53 +1,47 @@
-"""Pure pagination helpers shared by every listing RPC across the four services.
-
-Kept in one module rather than duplicated per service file (or folded into the client)
-because `document.py`, `graph.py`, `file.py`, and `tenant.py` all need the identical
-three functions.
-"""
+"""Pagination helpers shared by every listing RPC."""
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import AbstractSet, Optional
 
 from rociadb_sdk._pb.upstream.v1 import upstream_pb2 as pb
 from rociadb_sdk.errors import RociaDbValidationError
 
-#: Applied whenever a caller omits `limit` on a paginated call.
+#: Page size sent whenever a caller omits `limit`.
 DEFAULT_PAGE_SIZE = 20
+
+_MAX_UINT32 = 4_294_967_295
 
 
 def _page_request(limit: Optional[int], cursor: Optional[str]) -> pb.PageRequest:
-    """Build the `PageRequest` for a listing RPC, applying `DEFAULT_PAGE_SIZE`.
+    """Build a `PageRequest`, always with an explicit limit (20 by default) so the page
+    size never depends on the server's own default.
 
-    Rejects a non-positive `limit` with `RociaDbValidationError` before any RPC - the
-    server does the same for zero, but only after a round trip. The server's own
-    page-size ceiling (`limits.max_page_size`, 200 by default) is intentionally not
-    duplicated here: it is configurable server-side, so any positive limit is forwarded
-    unchanged and the server has the final say.
+    A limit that is not an integer in ``1..2**32-1`` is refused before any RPC. The
+    server's ceiling (``limits.max_page_size``, 200 by default) is configurable and
+    deliberately not duplicated here.
     """
-    if limit is not None and limit <= 0:
-        raise RociaDbValidationError(f"page limit must be greater than zero, got {limit}")
-    return pb.PageRequest(
-        limit=limit if limit is not None else DEFAULT_PAGE_SIZE, cursor=cursor or ""
-    )
+    resolved = DEFAULT_PAGE_SIZE if limit is None else limit
+    if (
+        isinstance(resolved, bool)
+        or not isinstance(resolved, int)
+        or not 0 < resolved <= _MAX_UINT32
+    ):
+        raise RociaDbValidationError(
+            f"page limit must be an integer greater than zero, got {limit!r}"
+        )
+    return pb.PageRequest(limit=resolved, cursor=cursor or "")
 
 
 def _optional_cursor(cursor: str) -> Optional[str]:
-    """Map the protobuf empty-string cursor (`""`, meaning "no further page") to `None`."""
+    """Map the protobuf empty-string cursor to ``None``."""
     return cursor or None
 
 
-def _next_pagination_cursor(
-    current_cursor: Optional[str], next_cursor: Optional[str]
-) -> Optional[str]:
-    """Decide whether a page-following loop should keep going.
-
-    Continues on any fresh cursor - including one attached to an empty or
-    shorter-than-`limit` page, since the server can legitimately hand back a short or
-    empty page mid-listing (e.g. an index entry surviving a deleted document) followed
-    by more data. Stops when `next_cursor` is absent, or when the server repeats the
-    cursor just used - a guard against looping forever on a misbehaving server.
-    """
-    if not next_cursor or next_cursor == current_cursor:
+def _next_pagination_cursor(seen: AbstractSet[str], next_cursor: Optional[str]) -> Optional[str]:
+    """The cursor to follow next, or ``None`` to stop: the server's cursor unless it is
+    absent or one already followed (a cycle of any length). A short or empty page never
+    stops a walk on its own."""
+    if not next_cursor or next_cursor in seen:
         return None
     return next_cursor

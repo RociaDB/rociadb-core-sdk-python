@@ -414,6 +414,12 @@ class GraphServiceStub:
             response_deserializer=google_dot_protobuf_dot_empty__pb2.Empty.FromString,
             _registered_method=True,
         )
+        self.GetEdge = channel.unary_unary(
+            "/rocia.v1.GraphService/GetEdge",
+            request_serializer=upstream_dot_v1_dot_upstream__pb2.GetEdgeRequest.SerializeToString,
+            response_deserializer=upstream_dot_v1_dot_upstream__pb2.GetEdgeResponse.FromString,
+            _registered_method=True,
+        )
         self.DeleteEdge = channel.unary_unary(
             "/rocia.v1.GraphService/DeleteEdge",
             request_serializer=upstream_dot_v1_dot_upstream__pb2.DeleteEdgeRequest.SerializeToString,
@@ -467,6 +473,12 @@ class GraphServiceServicer:
         context.set_details("Method not implemented!")
         raise NotImplementedError("Method not implemented!")
 
+    def GetEdge(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details("Method not implemented!")
+        raise NotImplementedError("Method not implemented!")
+
     def DeleteEdge(self, request, context):
         """Missing associated documentation comment in .proto file."""
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
@@ -514,6 +526,11 @@ def add_GraphServiceServicer_to_server(servicer, server):
             servicer.AddEdge,
             request_deserializer=upstream_dot_v1_dot_upstream__pb2.AddEdgeRequest.FromString,
             response_serializer=google_dot_protobuf_dot_empty__pb2.Empty.SerializeToString,
+        ),
+        "GetEdge": grpc.unary_unary_rpc_method_handler(
+            servicer.GetEdge,
+            request_deserializer=upstream_dot_v1_dot_upstream__pb2.GetEdgeRequest.FromString,
+            response_serializer=upstream_dot_v1_dot_upstream__pb2.GetEdgeResponse.SerializeToString,
         ),
         "DeleteEdge": grpc.unary_unary_rpc_method_handler(
             servicer.DeleteEdge,
@@ -631,6 +648,36 @@ class GraphService:
             "/rocia.v1.GraphService/AddEdge",
             upstream_dot_v1_dot_upstream__pb2.AddEdgeRequest.SerializeToString,
             google_dot_protobuf_dot_empty__pb2.Empty.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True,
+        )
+
+    @staticmethod
+    def GetEdge(
+        request,
+        target,
+        options=(),
+        channel_credentials=None,
+        call_credentials=None,
+        insecure=False,
+        compression=None,
+        wait_for_ready=None,
+        timeout=None,
+        metadata=None,
+    ):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            "/rocia.v1.GraphService/GetEdge",
+            upstream_dot_v1_dot_upstream__pb2.GetEdgeRequest.SerializeToString,
+            upstream_dot_v1_dot_upstream__pb2.GetEdgeResponse.FromString,
             options,
             channel_credentials,
             insecure,

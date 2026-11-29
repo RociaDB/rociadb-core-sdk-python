@@ -1,25 +1,29 @@
-"""DocumentService RPC methods: create, read, delete, search, list, and query documents."""
+"""DocumentService methods: write, read, delete, list, search and query documents."""
 
 from __future__ import annotations
 
-from typing import Any, Callable, Optional, Sequence, TypeVar, overload
+import logging
+from typing import Any, Callable, List, Optional, Sequence, TypeVar, overload
 from uuid import uuid4
 
-from rociadb_sdk._pagination import _optional_cursor, _page_request
+from rociadb_sdk._core import _ClientCore
+from rociadb_sdk._pagination import DEFAULT_PAGE_SIZE, _optional_cursor, _page_request
 from rociadb_sdk._pb.upstream.v1 import upstream_pb2 as pb
-from rociadb_sdk._pb.upstream.v1 import upstream_pb2_grpc as rpc
-from rociadb_sdk.errors import RociaDbValidationError, _call, _decode_json, _encode_json
+from rociadb_sdk.errors import RociaDbDecodeError, _decode_json, _encode_json
 from rociadb_sdk.types import (
     CollectionInfo,
     DocumentPage,
     DocumentQueryFilter,
     DocumentQueryOperator,
     DocumentQuerySort,
-    DocumentSortDirection,
+    DocumentQuerySortDirection,
+    DocumentWriteOptions,
     Page,
+    WriteOptions,
 )
 
 T = TypeVar("T")
+_logger = logging.getLogger("rociadb_sdk")
 
 _QUERY_OPERATOR_TO_PROTO = {
     DocumentQueryOperator.EQ: pb.QUERY_OPERATOR_EQ,
@@ -27,130 +31,101 @@ _QUERY_OPERATOR_TO_PROTO = {
     DocumentQueryOperator.CONTAINS: pb.QUERY_OPERATOR_CONTAINS,
 }
 _SORT_DIRECTION_TO_PROTO = {
-    DocumentSortDirection.ASC: pb.SORT_DIRECTION_ASC,
-    DocumentSortDirection.DESC: pb.SORT_DIRECTION_DESC,
+    DocumentQuerySortDirection.ASC: pb.SORT_DIRECTION_ASC,
+    DocumentQuerySortDirection.DESC: pb.SORT_DIRECTION_DESC,
 }
 
 
-class _DocumentMixin:
-    _documents: rpc.DocumentServiceStub
-    _graph: rpc.GraphServiceStub
+def _decode_document_page(
+    response: Any, context: str, decoder: Optional[Callable[[Any], Any]]
+) -> DocumentPage[Any]:
+    """Decode a page's items (an error names the item's index), cursor, total and ids,
+    which must pair one-to-one with the items or be empty (a pre-1.0.0 server)."""
+    ids: List[str] = list(response.ids)
+    if ids and len(ids) != len(response.json):
+        raise RociaDbDecodeError(
+            context, f"the server returned {len(ids)} ids for {len(response.json)} documents"
+        )
+    items: List[Any] = []
+    for index, data in enumerate(response.json):
+        try:
+            items.append(_decode_json(data, context))
+        except RociaDbDecodeError as exc:
+            raise RociaDbDecodeError(context, f"item {index}: {exc.__cause__}") from exc.__cause__
+    if decoder is not None:
+        items = [decoder(item) for item in items]
+    return DocumentPage(
+        items=items,
+        next_cursor=_optional_cursor(response.page.next_cursor),
+        total_count=response.total_count,
+        ids=ids,
+    )
 
+
+class _DocumentMixin(_ClientCore):
     async def put_document(
         self,
         tenant_id: str,
         collection: str,
         document_id: str,
         value: Any,
-        *,
-        request_id: Optional[str] = None,
+        options: Optional[DocumentWriteOptions] = None,
     ) -> None:
-        """Create or replace one JSON document.
+        """Create or replace one document - a **complete replacement**, not a merge:
+        fields the stored version has and `value` lacks are deleted.
 
-        `request_id` defaults to ``f"put_document:{collection}:{uuid4()}"`` when
-        omitted; reuse the same value on a retry so the server recognizes a repeated
-        write instead of applying it twice.
+        With ``options.node_binding``, also upserts the graph node
+        ``"{label}:{document_id}"`` carrying ``{"collection": .., "id": ..}``. The two
+        writes are **not atomic**: the document is written first, so a failed node
+        write leaves it without its binding. Both share one idempotency key, so
+        replaying the whole call is safe.
         """
-        await _call(
-            "PutDoc",
-            self._documents.PutDoc(
-                pb.PutDocRequest(
-                    tenant_id=tenant_id,
-                    collection=collection,
-                    id=document_id,
-                    json=_encode_json(value, "document json"),
-                    request_id=request_id
-                    if request_id is not None
-                    else f"put_document:{collection}:{uuid4()}",
-                )
-            ),
-        )
-
-    async def create_document(
-        self,
-        tenant_id: str,
-        collection: str,
-        document_id: str,
-        value: Any,
-        *,
-        node_label: Optional[str] = None,
-        node_graph: Optional[str] = None,
-        request_id: Optional[str] = None,
-    ) -> None:
-        """Create or replace a document and, optionally, a `label:id` graph node
-        pointing to it.
-
-        `node_label` and `node_graph` must be given together: if only one is set, this
-        raises `RociaDbValidationError` before any network call. Not atomic - the
-        document is written first and the node binding second, using its own
-        auto-generated idempotency key - so if the node write fails, the document is
-        left in place without its binding.
-        """
-        if (node_label is None) != (node_graph is None):
-            raise RociaDbValidationError(
-                "node_label and node_graph must be provided together "
-                f"(got node_label={node_label!r}, node_graph={node_graph!r})"
+        options = options or DocumentWriteOptions()
+        request_id = options.request_id or f"put_document:{collection}:{uuid4()}"
+        binding = options.node_binding
+        # Both payloads are encoded before anything is sent.
+        node_request = (
+            pb.PutNodeRequest(
+                tenant_id=tenant_id,
+                graph=binding.graph,
+                node_id=f"{binding.label}:{document_id}",
+                json=_encode_json({"collection": collection, "id": document_id}, "node json"),
+                request_id=request_id,
             )
-        await self.put_document(
+            if binding is not None
+            else None
+        )
+        request = pb.PutDocRequest(
+            tenant_id=tenant_id,
+            collection=collection,
+            id=document_id,
+            json=_encode_json(value, "document json"),
+            request_id=request_id,
+        )
+        _logger.debug(
+            "upserting document tenant_id=%r collection=%r document_id=%r has_node_binding=%s",
             tenant_id,
             collection,
             document_id,
-            value,
-            request_id=request_id
-            if request_id is not None
-            else f"put_document:{collection}:{uuid4()}",
+            binding is not None,
         )
-        if node_label is not None and node_graph is not None:
-            await _call(
-                "PutNode",
-                self._graph.PutNode(
-                    pb.PutNodeRequest(
-                        tenant_id=tenant_id,
-                        graph=node_graph,
-                        node_id=f"{node_label}:{document_id}",
-                        json=_encode_json(
-                            {"collection": collection, "id": document_id}, "node json"
-                        ),
-                        request_id=f"put_node:{uuid4()}",
-                    )
-                ),
+        await self._unary("failed to upsert document", self._documents.PutDoc, request)
+        if node_request is not None:
+            _logger.debug(
+                "upserting graph node binding for document tenant_id=%r graph=%r node_id=%r",
+                tenant_id,
+                node_request.graph,
+                node_request.node_id,
             )
-
-    async def delete_document(
-        self,
-        tenant_id: str,
-        collection: str,
-        document_id: str,
-        *,
-        request_id: Optional[str] = None,
-    ) -> None:
-        """Delete one document. Idempotent server-side: deleting an already-deleted or
-        never-existing document is not an error.
-        """
-        await _call(
-            "DeleteDoc",
-            self._documents.DeleteDoc(
-                pb.DeleteDocRequest(
-                    tenant_id=tenant_id,
-                    collection=collection,
-                    id=document_id,
-                    request_id=request_id
-                    if request_id is not None
-                    else f"delete_document:{collection}:{uuid4()}",
-                )
-            ),
-        )
+            await self._unary(
+                "failed to upsert graph node binding", self._graph.PutNode, node_request
+            )
 
     @overload
     async def get_document(self, tenant_id: str, collection: str, document_id: str) -> Any: ...
     @overload
     async def get_document(
-        self,
-        tenant_id: str,
-        collection: str,
-        document_id: str,
-        *,
-        decoder: Callable[[Any], T],
+        self, tenant_id: str, collection: str, document_id: str, *, decoder: Callable[[Any], T]
     ) -> T: ...
     async def get_document(
         self,
@@ -158,83 +133,50 @@ class _DocumentMixin:
         collection: str,
         document_id: str,
         *,
-        decoder: Optional[Callable[[Any], T]] = None,
+        decoder: Optional[Callable[[Any], Any]] = None,
     ) -> Any:
-        """Fetch and JSON-decode one document.
-
-        Without `decoder`, the decoded JSON value is returned as-is. With `decoder`,
-        its return value is returned instead - Python has no reified generic type
-        parameter to select a return type at the call site.
-        """
-        response = await _call(
-            "GetDoc",
-            self._documents.GetDoc(
-                pb.GetDocRequest(tenant_id=tenant_id, collection=collection, id=document_id)
-            ),
+        """Fetch one document and decode its JSON (then `decoder`, when given). An
+        unknown id is ``NOT_FOUND``."""
+        _logger.debug(
+            "loading document tenant_id=%r collection=%r document_id=%r",
+            tenant_id,
+            collection,
+            document_id,
+        )
+        response = await self._unary(
+            "failed to load document",
+            self._documents.GetDoc,
+            pb.GetDocRequest(tenant_id=tenant_id, collection=collection, id=document_id),
         )
         value = _decode_json(response.json, "document")
         return decoder(value) if decoder is not None else value
 
-    @overload
-    async def find_documents_by_field(
+    async def delete_document(
         self,
         tenant_id: str,
         collection: str,
-        field: str,
-        value: Any,
-        *,
-        limit: Optional[int] = None,
-        cursor: Optional[str] = None,
-    ) -> DocumentPage[Any]: ...
-    @overload
-    async def find_documents_by_field(
-        self,
-        tenant_id: str,
-        collection: str,
-        field: str,
-        value: Any,
-        *,
-        limit: Optional[int] = None,
-        cursor: Optional[str] = None,
-        decoder: Callable[[Any], T],
-    ) -> DocumentPage[T]: ...
-    async def find_documents_by_field(
-        self,
-        tenant_id: str,
-        collection: str,
-        field: str,
-        value: Any,
-        *,
-        limit: Optional[int] = None,
-        cursor: Optional[str] = None,
-        decoder: Optional[Callable[[Any], T]] = None,
-    ) -> DocumentPage[Any]:
-        """Find documents whose `field` equals the JSON scalar `value` (`FindByField`).
-
-        `value` must encode to a JSON scalar - the server rejects an object or array
-        with `INVALID_ARGUMENT`. `total_count` on the returned page is an index count
-        over matching entries: not free (unlike `list_documents`), and not as expensive
-        as `query_documents`.
-        """
-        response = await _call(
-            "FindByField",
-            self._documents.FindByField(
-                pb.FindByFieldRequest(
-                    tenant_id=tenant_id,
-                    collection=collection,
-                    field=field,
-                    value_json=_encode_json(value, "search value"),
-                    page=_page_request(limit, cursor),
-                )
-            ),
+        document_id: str,
+        options: Optional[WriteOptions] = None,
+    ) -> None:
+        """Delete one document. **Idempotent**: deleting a document that does not
+        exist succeeds, so a wrong id is not reported - read it first when that
+        matters."""
+        options = options or WriteOptions()
+        _logger.debug(
+            "deleting document tenant_id=%r collection=%r document_id=%r",
+            tenant_id,
+            collection,
+            document_id,
         )
-        items = [_decode_json(item, "search results") for item in response.json]
-        if decoder is not None:
-            items = [decoder(item) for item in items]
-        return DocumentPage(
-            items=items,
-            next_cursor=_optional_cursor(response.page.next_cursor),
-            total_count=response.total_count,
+        await self._unary(
+            "failed to delete document",
+            self._documents.DeleteDoc,
+            pb.DeleteDocRequest(
+                tenant_id=tenant_id,
+                collection=collection,
+                id=document_id,
+                request_id=options.request_id or f"delete_document:{collection}:{uuid4()}",
+            ),
         )
 
     @overload
@@ -242,7 +184,6 @@ class _DocumentMixin:
         self,
         tenant_id: str,
         collection: str,
-        *,
         limit: Optional[int] = None,
         cursor: Optional[str] = None,
     ) -> DocumentPage[Any]: ...
@@ -251,51 +192,102 @@ class _DocumentMixin:
         self,
         tenant_id: str,
         collection: str,
-        *,
         limit: Optional[int] = None,
         cursor: Optional[str] = None,
+        *,
         decoder: Callable[[Any], T],
     ) -> DocumentPage[T]: ...
     async def list_documents(
         self,
         tenant_id: str,
         collection: str,
-        *,
         limit: Optional[int] = None,
         cursor: Optional[str] = None,
-        decoder: Optional[Callable[[Any], T]] = None,
+        *,
+        decoder: Optional[Callable[[Any], Any]] = None,
     ) -> DocumentPage[Any]:
-        """Return one page of every document in `collection` (`ListDoc`).
-
-        `total_count` on the returned page is free: the server keeps a running
-        per-collection counter updated on every write, so reading it costs nothing
-        beyond the listing itself.
-        """
-        response = await _call(
-            "ListDoc",
-            self._documents.ListDoc(
-                pb.ListDocRequest(
-                    tenant_id=tenant_id, collection=collection, page=_page_request(limit, cursor)
-                )
+        """One page of every document in `collection` (``ListDoc``). Its
+        `total_count` is free."""
+        _logger.debug(
+            "listing documents tenant_id=%r collection=%r limit=%s cursor=%r",
+            tenant_id,
+            collection,
+            limit or DEFAULT_PAGE_SIZE,
+            cursor or "",
+        )
+        response = await self._unary(
+            "failed to list documents",
+            self._documents.ListDoc,
+            pb.ListDocRequest(
+                tenant_id=tenant_id, collection=collection, page=_page_request(limit, cursor)
             ),
         )
-        items = [_decode_json(item, "listed documents") for item in response.json]
-        if decoder is not None:
-            items = [decoder(item) for item in items]
-        return DocumentPage(
-            items=items,
-            next_cursor=_optional_cursor(response.page.next_cursor),
-            total_count=response.total_count,
+        return _decode_document_page(response, "listed documents", decoder)
+
+    @overload
+    async def search_documents(
+        self,
+        tenant_id: str,
+        collection: str,
+        search_field: str,
+        value: Any,
+        limit: Optional[int] = None,
+        cursor: Optional[str] = None,
+    ) -> DocumentPage[Any]: ...
+    @overload
+    async def search_documents(
+        self,
+        tenant_id: str,
+        collection: str,
+        search_field: str,
+        value: Any,
+        limit: Optional[int] = None,
+        cursor: Optional[str] = None,
+        *,
+        decoder: Callable[[Any], T],
+    ) -> DocumentPage[T]: ...
+    async def search_documents(
+        self,
+        tenant_id: str,
+        collection: str,
+        search_field: str,
+        value: Any,
+        limit: Optional[int] = None,
+        cursor: Optional[str] = None,
+        *,
+        decoder: Optional[Callable[[Any], Any]] = None,
+    ) -> DocumentPage[Any]:
+        """Find documents whose `search_field` equals `value`, serialized to JSON
+        (``FindByField``). Its `total_count` counts the matching index entries."""
+        _logger.debug(
+            "searching documents by field tenant_id=%r collection=%r search_field=%r "
+            "limit=%s cursor=%r",
+            tenant_id,
+            collection,
+            search_field,
+            limit or DEFAULT_PAGE_SIZE,
+            cursor or "",
         )
+        response = await self._unary(
+            "failed to search documents",
+            self._documents.FindByField,
+            pb.FindByFieldRequest(
+                tenant_id=tenant_id,
+                collection=collection,
+                field=search_field,
+                value_json=_encode_json(value, "search value"),
+                page=_page_request(limit, cursor),
+            ),
+        )
+        return _decode_document_page(response, "search results", decoder)
 
     @overload
     async def query_documents(
         self,
         tenant_id: str,
         collection: str,
-        filters: Sequence[DocumentQueryFilter] = (),
-        sort: Sequence[DocumentQuerySort] = (),
-        *,
+        filters: Sequence[DocumentQueryFilter],
+        sort: Sequence[DocumentQuerySort],
         limit: Optional[int] = None,
         cursor: Optional[str] = None,
     ) -> DocumentPage[Any]: ...
@@ -304,78 +296,78 @@ class _DocumentMixin:
         self,
         tenant_id: str,
         collection: str,
-        filters: Sequence[DocumentQueryFilter] = (),
-        sort: Sequence[DocumentQuerySort] = (),
-        *,
+        filters: Sequence[DocumentQueryFilter],
+        sort: Sequence[DocumentQuerySort],
         limit: Optional[int] = None,
         cursor: Optional[str] = None,
+        *,
         decoder: Callable[[Any], T],
     ) -> DocumentPage[T]: ...
     async def query_documents(
         self,
         tenant_id: str,
         collection: str,
-        filters: Sequence[DocumentQueryFilter] = (),
-        sort: Sequence[DocumentQuerySort] = (),
-        *,
+        filters: Sequence[DocumentQueryFilter],
+        sort: Sequence[DocumentQuerySort],
         limit: Optional[int] = None,
         cursor: Optional[str] = None,
-        decoder: Optional[Callable[[Any], T]] = None,
+        *,
+        decoder: Optional[Callable[[Any], Any]] = None,
     ) -> DocumentPage[Any]:
-        """Run a paginated, multi-filter, multi-sort document query (`QueryDoc`).
-
-        Filters are ANDed together; sort levels are applied in the order given.
-        `total_count` on the returned page is expensive - the server only knows it
-        after filtering the complete candidate set, so its cost scales with that set on
-        every call. Never loop on this just to obtain a count.
-        """
-        proto_filters = [
-            pb.QueryFilter(
-                field=item.field,
-                operator=_QUERY_OPERATOR_TO_PROTO[item.operator],
-                values_json=[_encode_json(v, "query filter value") for v in item.values],
-            )
-            for item in filters
-        ]
-        proto_sort = [
-            pb.QuerySort(field=item.field, direction=_SORT_DIRECTION_TO_PROTO[item.direction])
-            for item in sort
-        ]
-        response = await _call(
-            "QueryDoc",
-            self._documents.QueryDoc(
-                pb.QueryDocRequest(
-                    tenant_id=tenant_id,
-                    collection=collection,
-                    filters=proto_filters,
-                    sort=proto_sort,
-                    page=_page_request(limit, cursor),
+        """Run a paginated multi-filter query (``QueryDoc``): filters combine with AND,
+        sort levels apply in order. Its `total_count` is **expensive** - the server
+        filters the whole candidate set to know it - so never loop on it for a count."""
+        _logger.debug(
+            "querying documents tenant_id=%r collection=%r filter_count=%d sort_count=%d "
+            "limit=%s cursor=%r",
+            tenant_id,
+            collection,
+            len(filters),
+            len(sort),
+            limit or DEFAULT_PAGE_SIZE,
+            cursor or "",
+        )
+        request = pb.QueryDocRequest(
+            tenant_id=tenant_id,
+            collection=collection,
+            filters=[
+                pb.QueryFilter(
+                    field=item.field,
+                    operator=_QUERY_OPERATOR_TO_PROTO[DocumentQueryOperator(item.operator)],
+                    values_json=[_encode_json(v, "query filter value") for v in item.values],
                 )
-            ),
+                for item in filters
+            ],
+            sort=[
+                pb.QuerySort(
+                    field=item.field,
+                    direction=_SORT_DIRECTION_TO_PROTO[DocumentQuerySortDirection(item.direction)],
+                )
+                for item in sort
+            ],
+            page=_page_request(limit, cursor),
         )
-        items = [_decode_json(item, "queried documents") for item in response.json]
-        if decoder is not None:
-            items = [decoder(item) for item in items]
-        return DocumentPage(
-            items=items,
-            next_cursor=_optional_cursor(response.page.next_cursor),
-            total_count=response.total_count,
-        )
+        response = await self._unary("failed to query documents", self._documents.QueryDoc, request)
+        return _decode_document_page(response, "queried documents", decoder)
 
     async def list_collections(
-        self, tenant_id: str, *, limit: Optional[int] = None, cursor: Optional[str] = None
+        self, tenant_id: str, limit: Optional[int] = None, cursor: Optional[str] = None
     ) -> Page[CollectionInfo]:
-        """List the document collections holding at least one document, each with its
-        document count.
-        """
-        response = await _call(
-            "ListCollections",
-            self._documents.ListCollections(
-                pb.ListCollectionsRequest(tenant_id=tenant_id, page=_page_request(limit, cursor))
-            ),
+        """List the collections holding at least one document, each with its count."""
+        _logger.debug(
+            "listing collections tenant_id=%r limit=%s cursor=%r",
+            tenant_id,
+            limit or DEFAULT_PAGE_SIZE,
+            cursor or "",
         )
-        items = [
-            CollectionInfo(collection=item.collection, count=item.count)
-            for item in response.collections
-        ]
-        return Page(items=items, next_cursor=_optional_cursor(response.page.next_cursor))
+        response = await self._unary(
+            "failed to list collections",
+            self._documents.ListCollections,
+            pb.ListCollectionsRequest(tenant_id=tenant_id, page=_page_request(limit, cursor)),
+        )
+        return Page(
+            items=[
+                CollectionInfo(collection=i.collection, count=i.count) for i in response.collections
+            ],
+            next_cursor=_optional_cursor(response.page.next_cursor),
+        )

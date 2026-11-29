@@ -3,7 +3,7 @@
 Run after any change to `proto/`. The generated files are committed so that
 installing the SDK never requires protoc.
 
-    uv run --python 3.10 python scripts/generate_proto.py
+    uv run python scripts/generate_proto.py
 """
 
 from __future__ import annotations

@@ -1,0 +1,65 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+# Every job runs on a GitHub-hosted runner: this repository is public, and a pull
+# request from a fork runs the fork's own workflow and test code.
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked
+      - run: uv run ruff check
+      - run: uv run ruff format --check
+      - run: uv run mypy
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The range declared in pyproject.toml: requires-python = ">=3.11,<3.16".
+        python: ["3.11", "3.12", "3.13", "3.14", "3.15"]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: uv sync --locked
+      - run: uv run pytest -q
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v6
+      - run: uv build
+      - name: The wheel holds the package and the generated stubs, and no tests
+        run: |
+          wheel="$(ls dist/*.whl)"
+          contents="$(python3 -m zipfile -l "$wheel" | awk 'NR>1 {print $1}')"
+          for required in rociadb_sdk/__init__.py rociadb_sdk/py.typed \
+            rociadb_sdk/_pb/upstream/v1/upstream_pb2.py rociadb_sdk/_pb/upstream/v1/upstream_pb2_grpc.py; do
+            grep -qxF "$required" <<<"$contents" || { echo "missing from the wheel: $required"; exit 1; }
+          done
+          if grep -qE '(^|/)tests/' <<<"$contents"; then echo "tests must not be in the wheel"; exit 1; fi
+
+  # The .proto is copied from RociaDB/rociadb-sdks, the public home of the server
+  # contract. Needs no secret, so it also runs on pull requests from forks.
+  proto-contract:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: bash scripts/check-proto.sh
