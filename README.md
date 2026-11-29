@@ -1,961 +1,533 @@
 # RociaDB Python SDK
 
-Typed, async Python client for the RociaDB document, graph, file, and tenant
-gRPC services. It covers all 22 RPCs exposed by the packaged protobuf and
-adds pagination helpers, JSON encoding/decoding, bounded batch operations,
-OAuth2 client-credentials auth with automatic background token refresh, and
-ergonomic file streaming, so callers work with plain Python values instead of
-hand-building protobuf messages.
+Typed, asynchronous Python client for RociaDB's gRPC upstream services:
+documents, graph, files and tenants — all 23 RPCs behind one client, on
+`grpc.aio`.
+
+The SDK handles connection setup, OAuth2 client-credentials authentication with
+automatic token refresh, JSON encoding and decoding of payloads, pagination
+bookkeeping and the file-upload wire contract, so callers work with plain Python
+values instead of hand-building protobuf messages.
+
+It speaks the gRPC contract of **rocia-db 1.0.0**: the `.proto` in
+[`proto/`](proto/) is a byte-for-byte copy of the contract published in
+[`rociadb-sdks`](https://github.com/RociaDB/rociadb-sdks) for that server
+release, and [`proto/CONTRACT`](proto/CONTRACT) names the version. An older
+server still answers every call; it just leaves out what 1.0.0 added — document
+ids on listings, and caller-supplied file dates.
+
+Upgrading from 1.x? See [`CHANGELOG.md`](CHANGELOG.md) for the migration table.
 
 ## Contents
 
-- [What the SDK Manages](#what-the-sdk-manages)
-- [Requirements and Installation](#requirements-and-installation)
-- [Connecting](#connecting)
+- [Installation](#installation)
+- [Quick start](#quick-start)
+- [Conventions](#conventions)
 - [Authentication](#authentication)
-- [Pagination](#pagination)
+- [Errors and retries](#errors-and-retries)
 - [Documents](#documents)
 - [Graph](#graph)
 - [Files](#files)
 - [Tenants](#tenants)
-- [Idempotence and Retries](#idempotence-and-retries)
-- [Error Handling](#error-handling)
-- [API Coverage](#api-coverage)
-- [Parity with the Other SDKs](#parity-with-the-other-sdks)
-- [Development and Testing](#development-and-testing)
+- [Transport and TLS](#transport-and-tls)
+- [Development](#development)
 
-## What the SDK Manages
-
-RociaDB organizes data around four identifiers:
-
-- A `tenant_id` segments data by customer or workspace. Every RPC except
-  `list_tenants` requires one.
-- A document `collection` groups JSON documents addressed by `document_id`.
-- A `graph` groups nodes and directed edges. Node IDs conventionally use
-  `label:id`, for example `product:sku-123`.
-- A file `bucket` groups binary objects addressed by `file_id`.
-
-Document, node, and edge payloads are plain JSON-serializable Python values
-(`dict`, `list`, `str`, `int`, `float`, `bool`, `None`). Read methods that
-decode a payload accept an optional `decoder` keyword argument to turn the
-raw JSON value into a caller-supplied type; the SDK itself performs no
-runtime schema validation beyond "is this valid JSON".
-
-**`tenant_id` is not a security boundary.** It is not derived from the
-caller's identity, so any authenticated client can address any `tenant_id` —
-it exists to segment data for application-level purposes, not to isolate
-customers from each other at the protocol level. Per-user or per-customer
-authorization is the calling application's responsibility; see
-[Authentication](#authentication) for what the server does check.
-
-## Requirements and Installation
-
-- Python 3.10 through 3.14
-- A reachable RociaDB gRPC endpoint
-- OAuth2 client credentials, unless authentication is explicitly disabled
+## Installation
 
 ```bash
 pip install rociadb-sdk
 ```
 
-or, with [uv](https://docs.astral.sh/uv/):
+Python 3.11 to 3.15. The only runtime dependencies are `grpcio` and `protobuf`;
+the generated stubs ship in the package, so no `protoc` is needed.
 
-```bash
-uv add rociadb-sdk
-```
-
-The only runtime dependencies are `grpcio` and `protobuf` — the OAuth2 token
-exchange is done with `urllib.request` from the standard library, not a
-third-party HTTP client. The SDK is asynchronous, built on `grpc.aio`, and
-ships full inline type annotations (a `py.typed` marker) that pass
-`mypy --strict` in a consumer's own codebase.
-
-## Connecting
-
-Use the builder when you want fluent configuration:
+## Quick start
 
 ```python
-from rociadb_sdk import RociaDbBuilder
+import asyncio
 
-client = await (
-    RociaDbBuilder()
-    .host("https://db.example.com:443")
-    .auth_client_credentials(
-        "https://auth.example.com/oauth/token",
-        "client-id",
-        "client-secret",
+from rociadb_sdk import (
+    DocumentWriteOptions,
+    EdgeInput,
+    FileUploadOptions,
+    NodeBinding,
+    RociaDbBuilder,
+)
+
+
+async def main() -> None:
+    client = await (
+        RociaDbBuilder()
+        .host("http://127.0.0.1:50051")
+        .auth_client_credentials("https://example.com/token", "client-id", "client-secret")
+        .build()
     )
-    .connect_timeout(15.0)
-    .build()
-)
+    async with client:
+        # Write a document, and bind a graph node to it in the same call.
+        await client.put_document(
+            "tenant-1",
+            "products",
+            "sku-123",
+            {"sku": "sku-123", "label": "Widget"},
+            DocumentWriteOptions(node_binding=NodeBinding("product", "catalog")),
+        )
+
+        product = await client.get_document("tenant-1", "products", "sku-123")
+
+        # Write a second node and relate the two.
+        await client.put_node("tenant-1", "catalog", "group:grp-1", {"name": "Widgets"})
+        await client.add_edge(
+            "tenant-1",
+            "catalog",
+            EdgeInput("edge-1", "product:sku-123", "group:grp-1", "belongs_to", {"weight": 1}),
+        )
+
+        # Upload a file: the SHA-256 digest and the 1 MiB chunking are handled here.
+        await client.upload_file(
+            "tenant-1",
+            "assets",
+            "manual.txt",
+            b"hello RociaDB",
+            FileUploadOptions(content_type="text/plain"),
+        )
+
+
+asyncio.run(main())
 ```
 
-`http://` creates an insecure gRPC channel and `https://` enables TLS.
-RociaDB servers do not terminate TLS themselves — they listen in clear text —
-so `https://` is only meaningful when it points at a reverse proxy sitting in
-front of the server; that proxy is the normal production endpoint, typically
-on port 443 (a bare `https://host` with no explicit port defaults to it, the
-same way `http://host` defaults to port 80). Point `http://host:50051` (the
-default gRPC port) directly at a RociaDB process for a local or unproxied
-connection instead.
+Build one client and share it: every method is safe to call concurrently from
+many tasks. `close()` it on shutdown (or use it as an `async with` context
+manager) to stop the background token refresh and close the channel.
 
-When `.auth_client_credentials(...)` is not called and auth is not disabled,
-each of the token URL, client ID, and client secret falls back independently
-to an environment variable:
+## Conventions
 
-```text
-AUTH_TOKEN_URL
-AUTH_CLIENT_ID
-AUTH_CLIENT_SECRET
-```
+### One method per operation
 
-For a controlled local environment, authentication can be disabled
-explicitly:
+There is exactly one method per server operation. Everything optional travels in
+an options dataclass passed as the **last** argument:
+
+- `WriteOptions(request_id=...)` for a write whose only tunable is its
+  idempotency key: `delete_document`, `put_node`, `delete_edge`, `delete_file`.
+- `DocumentWriteOptions(request_id=..., node_binding=NodeBinding(label, graph))`
+  for `put_document`.
+- `FileUploadOptions` and `FileStreamUploadOptions` for the two assisted uploads.
+- `NodeInput` and `EdgeInput` carry one node or edge to write, by name rather
+  than as a run of same-typed positional arguments.
+
+Reads that decode a payload return the decoded JSON, or pass it through a
+`decoder=` callable for a typed result:
+`await client.get_document(..., decoder=Product.from_dict)`. The SDK does not
+validate payloads otherwise. Pagination is `limit`, then `cursor`, always the
+last two (optional) arguments, and `tenant_id` is the first argument of every
+tenant-scoped call. Durations are seconds.
+
+### Idempotency keys
+
+The server deduplicates a write on `(tenant, operation, target, request_id)`.
+Left unset, the SDK mints a fresh `"<operation>:<uuid>"` key per call, which
+protects against a network replay of one call but not against the caller
+issuing the same logical write twice. Supply your own — and reuse it on every
+retry — whenever a replay after a timeout must not write twice:
 
 ```python
-client = await RociaDbBuilder().host("http://127.0.0.1:50051").disable_auth().build()
-```
-
-A direct, non-fluent constructor covers the same options in one call:
-
-```python
-from rociadb_sdk import RociaDbClient
-
-client = await RociaDbClient.connect(
-    "https://db.example.com:443",
-    auth_token_url="https://auth.example.com/oauth/token",
-    auth_client_id="client-id",
-    auth_client_secret="client-secret",
-    connect_timeout=15.0,
-)
-```
-
-Omitting `host` defaults to `"http://127.0.0.1:50051"`; omitting any of the
-three `auth_*` keyword arguments falls back to its environment variable
-exactly as the builder does. `RociaDbClient` also supports the async
-context-manager protocol, which calls `close()` automatically:
-
-```python
-async with await RociaDbClient.connect(disable_auth=True) as client:
-    tenants = await client.list_tenants()
-```
-
-Create one client per upstream configuration and reuse it — a single
-`RociaDbClient` instance is already safe to call concurrently from many
-`asyncio` tasks, with no locking or cloning step needed. Call `close()`
-during graceful shutdown; the client must not be reused afterward.
-
-`.connect_timeout(seconds)` sets the deadline applied while every service
-connects; call it on the builder before `.build()`, or pass
-`connect_timeout` directly to `RociaDbClient.connect(...)`. When neither is
-supplied, the client falls back to its own default of **10.0 seconds**
-(`DEFAULT_CONNECT_TIMEOUT`), so a slow or unreachable DNS/TCP target fails
-after a bounded wait instead of hanging forever. A non-positive value raises
-`RociaDbValidationError` immediately when `.connect_timeout(...)` is called,
-before any connection attempt is made.
-
-`.host(...)` must resolve to a bare hostname and port — no path component
-beyond an absent one or a lone `/`. A mistyped host with a leftover path
-(`http://127.0.0.1:50051/v1`, pasted from somewhere else) is rejected with
-`RociaDbConnectionError` before any connection attempt, rather than silently
-dialing the host and dropping the path.
-
-## Authentication
-
-Every call carries a bearer token as gRPC metadata:
-
-```text
-authorization: Bearer <jwt>
-```
-
-The SDK obtains it from the configured token URL with a standard OAuth2
-client-credentials request (`POST`, `application/x-www-form-urlencoded`,
-`grant_type=client_credentials&client_id=...&client_secret=...`) and expects
-a response shaped like:
-
-```json
-{ "access_token": "...", "token_type": "Bearer", "expires_in": 600 }
-```
-
-**Tokens issued by RociaDB's identity provider are valid for 600 seconds (10
-minutes), fixed server-side.** The SDK does not hardcode that number — it
-reads `expires_in` from each response — but in practice it is always 600.
-
-A background task refreshes the cached token on its own schedule for as
-long as the client is open, derived from the last reported token lifetime:
-`max(expires_in * 2 // 3, 5.0)` seconds — about 400 seconds for the IdP's
-fixed 600-second lifetime, leaving margin so the token never actually
-expires between two refreshes. As long as the client stays open, you never
-need to schedule or poll for a refresh yourself.
-
-### `UNAUTHENTICATED` vs `PERMISSION_DENIED`
-
-These two statuses look similar but call for opposite handling:
-
-- **`UNAUTHENTICATED`** — the token is missing, expired, malformed, or signed
-  by a different issuer. Treat this as a renewal signal: refresh the token
-  and retry.
-- **`PERMISSION_DENIED`** — the token is valid but its scope does not cover
-  the operation. Retrying does not help, even after a refresh, because a
-  fresh token carries the same scope. Two causes exist:
-  - a **read-only** scoped client called one of the 7 write RPCs:
-    `put_document`/`create_document`, `delete_document`,
-    `put_node`/`put_nodes`, `add_edge`/`add_edges`, `delete_edge`,
-    `upload_file`/`upload_file_chunked`/`upload_file_raw`, or
-    `delete_file`. A read-only token is not otherwise crippled — all 15
-    read RPCs remain available.
-  - an **admin**-scoped token was presented — the credentials used to manage
-    `rocia-idp` service accounts, not to read or write data. It is rejected
-    on all 22 RPCs, reads included. If a read you expect to work returns
-    `PERMISSION_DENIED`, check which `client_id` produced the token: the
-    data-plane account and the administration account are different
-    credentials.
-
-```python
-from rociadb_sdk import RociaDbStatusError
-
-try:
-    await client.get_document("tenant-1", "products", "sku-123")
-except RociaDbStatusError as error:
-    if error.is_unauthenticated():
-        await client.refresh_auth_token()
-        await client.get_document("tenant-1", "products", "sku-123")  # retry once
-    else:
-        raise  # includes PERMISSION_DENIED: retrying will not help
-```
-
-`is_unauthenticated()` and `is_permission_denied()` are defined on the base
-`RociaDbError` too (always returning `False` there), so either predicate is
-safe to call on any caught error without checking the exception type first.
-
-### Two ways to recover from `UNAUTHENTICATED`
-
-`client.invalidate_auth_token()` is the **lazy** option: synchronous,
-returns immediately, and makes no network call itself — it only wakes the
-background refresh task described above so it refreshes sooner. The cached
-token keeps being used for any call made before that background refresh
-actually completes, so calling `invalidate_auth_token()` immediately before
-retrying can still send the same, still-invalid token. `refresh_auth_token()`
-is the **eager** counterpart: it `await`s the round trip to the identity
-provider itself and only returns once a fresh token is confirmed and cached,
-or raises `RociaDbAuthError` on failure — the right choice immediately before
-retrying the call that just failed, as shown above.
-
-Reach for `invalidate_auth_token()` instead when you just want to mark the
-token stale without blocking on a fresh one right now — a fire-and-forget
-error handler that is not about to retry immediately, for example. Both are
-no-ops when the client was built with `disable_auth()`. Neither ever
-discards a still-valid cached token just because a refresh attempt failed: a
-failed background refresh is logged and retried on the next tick rather than
-clearing the cache.
-
-### Auth helpers outside a client
-
-`fetch_token` and `TokenManager` are importable from `rociadb_sdk.auth` for
-callers who need OAuth2 token handling outside of a `RociaDbClient` — to
-reuse the same access token against a different service, for example. They
-are not re-exported from the `rociadb_sdk` package root, since they are
-useful independently of any `RociaDbClient` instance:
-
-```python
-from rociadb_sdk.auth import TokenManager, fetch_token
-
-# One-off token exchange, no caching or refresh:
-token = await fetch_token("https://auth.example.com/oauth/token", "client-id", "client-secret")
-print(token.access_token, token.token_type, token.expires_in)
-
-# Cached, self-refreshing token manager - the same one RociaDbClient uses internally:
-token_manager = TokenManager("https://auth.example.com/oauth/token", "client-id", "client-secret")
-header = await token_manager.get_authorization_header()  # "Bearer <token>"
-```
-
-`fetch_token` performs one token exchange and returns; it does not cache
-anything. `TokenManager(...)` fetches nothing until its first
-`get_authorization_header()` call (or an explicit `await
-token_manager.refresh_now()`); starting its own background refresh loop
-requires `token_manager.spawn_refresh(token_manager.refresh_interval())`,
-which returns a `TokenRefreshHandle` to `await ....aclose()` on shutdown.
-
-## Pagination
-
-Every listing method — documents, collections, graphs, nodes, neighbors,
-buckets, files, and tenants — takes keyword-only `limit`/`cursor` arguments
-and returns a `Page[T]` (`items`, `next_cursor`), or a `DocumentPage[T]`
-which additionally carries `total_count`.
-
-- **`limit` must be a positive integer.** The SDK rejects `0` and negative
-  values client-side, before any RPC, with `RociaDbValidationError`. Omit it
-  to use the SDK's own default of 20 (`DEFAULT_PAGE_SIZE`).
-- **The server enforces its own ceiling**, `limits.max_page_size` (200 by
-  default, operator-configurable per deployment). A `limit` above that
-  ceiling is rejected server-side with `INVALID_ARGUMENT` — the SDK does
-  **not** hardcode 200, or any other ceiling, client-side.
-- **An absent `next_cursor` is the only end-of-list signal.** Loop while it
-  is not `None`:
-
-  ```python
-  from typing import Optional
-
-  cursor: Optional[str] = None
-  while True:
-      page = await client.list_documents("tenant-1", "products", limit=100, cursor=cursor)
-      for item in page.items:
-          print(item)
-      if page.next_cursor is None:
-          break
-      cursor = page.next_cursor
-  ```
-
-- **Do not stop because a page is short, or even empty.**
-  `find_documents_by_field`, `list_documents`, and `query_documents` in
-  particular can return fewer items than `limit` — or none at all — in the
-  middle of a paginated walk, when an index entry briefly survives the
-  document it points to being deleted. A short or empty page with a
-  non-`None` `next_cursor` is not the end; only the cursor tells you that.
-- **An exact-multiple total produces one extra, empty page.** If a
-  collection holds exactly `limit` items, the final full page still carries
-  a cursor — the server has no way to know it just emitted everything — so
-  the next call returns an empty page with `next_cursor=None`. This is
-  expected, not a bug; the loop above handles it correctly by construction.
-- Cursors are opaque: never construct, parse, or persist one across
-  sessions. Their shape differs per RPC and may change.
-
-`list_graphs`, `list_buckets`, and `list_nodes` paginate over graph/bucket
-names, not the items each one contains — a graph or bucket name appears once
-no matter how many nodes or files it holds.
-
-## Documents
-
-### Create, read, and delete
-
-```python
-product = {
-    "sku": "sku-123",
-    "label": "Widget",
-    "active": True,
-    "price": 19.9,
-}
-
-await client.put_document("tenant-1", "products", "sku-123", product)
-
-fetched = await client.get_document("tenant-1", "products", "sku-123")
-
-await client.delete_document("tenant-1", "products", "sku-123")
-```
-
-`get_document` accepts an optional `decoder` keyword to turn the raw JSON
-value into any type you like:
-
-```python
-from dataclasses import dataclass
-
-
-@dataclass
-class Product:
-    sku: str
-    label: str
-    active: bool
-    price: float
-
-
-typed = await client.get_document(
-    "tenant-1", "products", "sku-123", decoder=lambda raw: Product(**raw)
-)
-```
-
-`put_document` replaces the document completely — there is no partial merge
-— and recomputes its indexes (exact-match and trigram) in the same
-transaction. Its JSON payload is capped at the server's `limits.max_doc_bytes`
-(2 MiB by default); a larger payload is rejected with `INVALID_ARGUMENT`
-before anything is written. `delete_document` is idempotent: deleting a
-document that does not exist is not an error (contrast this with
-`delete_edge` in [Directed edges and neighbors](#directed-edges-and-neighbors),
-which is not).
-
-### Create a document and its graph reference
-
-`create_document` first stores the document, then optionally creates a graph
-node whose payload points back to `{"collection": ..., "id": ...}`:
-
-```python
-await client.create_document(
+await client.put_document(
     "tenant-1",
     "products",
     "sku-123",
-    product,
-    node_label="product",
-    node_graph="catalog",
+    {"sku": "sku-123"},
+    DocumentWriteOptions(request_id="reindex-job-42:sku-123"),
 )
-# Creates document products/sku-123 and node product:sku-123 in catalog.
+await client.delete_document(
+    "tenant-1", "products", "sku-124", WriteOptions(request_id="cleanup-7:sku-124")
+)
 ```
 
-`node_label` and `node_graph` must be supplied together — passing only one
-raises `RociaDbValidationError` before any network call. This is a
-composite, non-atomic operation: if the node write fails, the document
-remains stored and the caller should retry or compensate.
+| Call | Generated `request_id` |
+| ---- | ---------------------- |
+| `put_document` | `put_document:{collection}:<uuid>` |
+| `delete_document` | `delete_document:{collection}:<uuid>` |
+| `put_node`, `put_nodes` | `put_node:<uuid>` |
+| `add_edge`, `add_edges` | `add_edge:<uuid>` |
+| `delete_edge` | `delete_edge:<uuid>` |
+| `upload_file`, `upload_file_chunked` | `upload_file:<uuid>` |
+| `delete_file` | `delete_file:<uuid>` |
 
-### Search, query, and pagination
+`put_document` with a `node_binding` issues two writes and reuses the one key
+for both (the dedup scope includes the operation, so they cannot collide, and
+replaying the whole call stays idempotent). `upload_file_stream` generates
+nothing. Markers expire after the server's `gc.request_ttl_secs`, 24 hours by
+default.
 
-Use `find_documents_by_field` for one exact field lookup, `list_documents`
-for an unfiltered collection, and `query_documents` for multiple filters and
-sorting:
+### Pagination
+
+Every paginated read returns `Page` (`items`, `next_cursor`), except the three
+document reads that also report a total, which return `DocumentPage` (`items`,
+`next_cursor`, `total_count`, `ids`). **A `None` `next_cursor` is the only
+end-of-list signal** — a page can legitimately be short or empty mid-listing:
 
 ```python
-by_sku = await client.find_documents_by_field("tenant-1", "products", "sku", "sku-123")
-```
-
-`find_documents_by_field`'s `value` must encode to a JSON **scalar** — a
-string, number, boolean, or `None`. An object or array raises
-`INVALID_ARGUMENT` server-side; it uses the same exact-match index as
-`query_documents`'s `EQ` operator.
-
-```python
-from typing import Optional
-
-from rociadb_sdk import (
-    DocumentQueryFilter,
-    DocumentQueryOperator,
-    DocumentQuerySort,
-    DocumentSortDirection,
-)
-
-cursor: Optional[str] = None
+cursor = None
 while True:
-    page = await client.query_documents(
-        "tenant-1",
-        "products",
-        filters=[
-            DocumentQueryFilter(field="active", operator=DocumentQueryOperator.EQ, values=[True]),
-            DocumentQueryFilter(
-                field="label", operator=DocumentQueryOperator.CONTAINS, values=["Widget"]
-            ),
-        ],
-        sort=[DocumentQuerySort(field="price", direction=DocumentSortDirection.ASC)],
-        limit=50,
-        cursor=cursor,
-    )
-    for item in page.items:
-        print(item["sku"])
-    print("matching documents:", page.total_count)
-    if page.next_cursor is None:
-        break
+    page = await client.list_documents("tenant-1", "products", 100, cursor)
+    for document_id, document in zip(page.ids, page.items):
+        print(document_id, document)
     cursor = page.next_cursor
+    if cursor is None:
+        break
 ```
 
-Supported query operators are `EQ`, `IN`, and `CONTAINS`. Filters are sent in
-order and combined by the server with an implicit AND — there is no OR.
-`CONTAINS` is a case-insensitive substring match backed by a trigram index,
-with two restrictions: a `CONTAINS` term shorter than 3 characters is not
-indexable, and a query where *no* filter is indexable is rejected with
-`INVALID_ARGUMENT` rather than served by a full scan — pair a short
-`CONTAINS` term with an `EQ` or `IN` filter on another field. Cursors are
-opaque: pass `next_cursor` back unchanged.
+The SDK always sends an explicit limit — 20 when you give none — so the page size
+never depends on the server's default. A limit that is not a positive integer is
+refused locally (`RociaDbValidationError`); the server's ceiling
+(`limits.max_page_size`, 200 by default) is left to the server. Cursors are
+opaque: pass them back unchanged, to the same call with the same arguments.
 
-`total_count` is not uniformly cheap. `list_documents`'s count is read from
-a counter maintained on every write, so it costs nothing extra.
-`find_documents_by_field`'s count is an index count over matching entries —
-not free, but cheaper than a full evaluation. `query_documents`'s count is
-computed by evaluating the full filtered result set, so it scales with the
-number of matching documents — prefer `list_documents` (no filters) when you
-just need a count, and avoid calling `query_documents` in a loop purely to
-read `total_count`.
+## Authentication
 
-### Discovering collections
+`RociaDbBuilder` enables OAuth2 client-credentials auth by default, reading
+`AUTH_TOKEN_URL`, `AUTH_CLIENT_ID` and `AUTH_CLIENT_SECRET` from the environment
+unless `auth_client_credentials` supplies them. `build()` fetches the first
+token; from then on:
 
-`list_collections` returns the collections that hold at least one document,
-each with its document count:
+- a background task replaces the token after two thirds of its lifetime, and
+  retries a failed refresh with exponential, jittered backoff (about 1 s, 2 s,
+  4 s … up to 30 s) until one succeeds;
+- **every unary RPC answered `UNAUTHENTICATED` refreshes the token and retries
+  itself exactly once** — seeing that status therefore means the refreshed
+  credential was rejected too;
+- every streaming call refreshes first when less than five seconds of its
+  token's lifetime is left, and `upload_file` and the call that opens a download
+  also retry once on `UNAUTHENTICATED`. Only `upload_file_chunked` and
+  `upload_file_stream` are left to retry by hand: the SDK cannot re-read a source
+  you handed over.
+
+Concurrent refreshes coalesce into one request to the IdP, a failed one
+included. The token response is read leniently: `expires_in` may be a number or
+a numeric string (300 seconds is assumed, with a warning, when it is missing) and
+`token_type` defaults to `Bearer`.
+
+`await client.refresh_auth_token()` refreshes now and waits;
+`client.invalidate_auth_token()` only wakes the background refresh. Both are
+no-ops with `disable_auth()`, which turns the whole mechanism off for a
+controlled local deployment. For tokens outside a client, `fetch_token` and
+`TokenManager` are exported too.
+
+`UNAUTHENTICATED` means "renew your token"; `PERMISSION_DENIED` means the token
+is valid but lacks the scope, and no refresh will help. `tenant_id` is a
+business-level partition, **not a security boundary**: any authenticated client
+can address any tenant, and per-customer authorization is the calling
+application's responsibility.
+
+The SDK logs through the `rociadb_sdk` logger: one `DEBUG` line per RPC with its
+identifiers and no payloads, and `WARNING` only for things it worked around on its
+own (auth disabled, a non-`https` token URL, a failed background or pre-flight
+refresh, a missing `expires_in`). It never logs a token, a client secret, a
+client id or a token URL, and none of them appears in a `repr`.
+
+## Errors and retries
+
+Every failure is a `RociaDbError`. Its subclass names the cause:
+
+| Exception | Raised for |
+| --- | --- |
+| `RociaDbStatusError` | The server answered with a non-OK gRPC status: `code`, `reason` (the server's `reason` trailer) and `operation` are set. A connection lost after the client was built arrives here as `UNAVAILABLE`. |
+| `RociaDbConfigError` | A configuration mistake: missing or malformed host, missing `AUTH_*` value, a non-positive timeout or `max_file_bytes`. |
+| `RociaDbConnectionError` | The initial dial failed. |
+| `RociaDbAuthError` | The IdP failed or refused. |
+| `RociaDbEncodeError` / `RociaDbDecodeError` | A value could not be serialized to JSON, or a response could not be decoded. `context` says what. |
+| `RociaDbIoError` | An I/O object you supplied failed: an upload source that raised, a download writer that refused bytes. `context` says which. |
+| `RociaDbValidationError` | A client-side rule on one call's arguments: page limit, file size, checksum length, a chunk source whose size disagrees with `size_bytes`. |
+| `RociaDbChecksumMismatchError` / `RociaDbSizeMismatchError` | A verified download did not match what `stat_file` reported; `expected` and `actual` are set. |
+
+Predicates on every `RociaDbError` cover the codes worth branching on:
+`is_unauthenticated()`, `is_permission_denied()`, `is_not_found()`,
+`is_invalid_argument()`, `is_already_exists()`, `is_aborted()`.
 
 ```python
-collections = await client.list_collections("tenant-1", limit=50)
-for info in collections.items:
-    print(info.collection, info.count)
+from rociadb_sdk import RociaDbError
+
+try:
+    product = await client.get_document("tenant-1", "products", "sku-123")
+except RociaDbError as error:
+    if not error.is_not_found():
+        raise
+    product = None  # "absent" is usually a value in your domain, not a failure
 ```
+
+`ABORTED` is the one status the server expects every caller to replay, on reads
+as well as writes. `client.retry(policy, operation)` replays while the operation
+raises `ABORTED` (and `UNAVAILABLE` with `retry_unavailable=True`), with
+exponential backoff and full jitter. Build the idempotency key **once, outside the
+closure**:
+
+```python
+from rociadb_sdk import RetryPolicy, WriteOptions
+
+options = WriteOptions(request_id="import-batch-7:node-1")
+await client.retry(
+    RetryPolicy(max_attempts=5, base_delay=0.05),
+    lambda: client.put_node("tenant-1", "catalog", "node-1", {"ok": True}, options),
+)
+```
+
+Defaults: `max_attempts=3`, `base_delay=0.1`, `max_delay=2.0`,
+`retry_unavailable=False`. A server-side `UNAVAILABLE` can follow a write that
+landed, so only enable it for reads and for writes with a caller-supplied
+`request_id`.
+
+The 1.0.0 server's `reason` values: `invalid_argument`, `not_found`,
+`already_exists`, `permission_denied`, `unauthenticated`, `internal`, plus
+`tenant_purging`, `installation_purging`, `installation_purged`
+(`FAILED_PRECONDITION`), `storage_quota_exceeded`, `disk_full`
+(`RESOURCE_EXHAUSTED`), and `write_timeout`, `storage_unavailable`,
+`purge_marks_stale` (`UNAVAILABLE`).
+
+### Timeouts
+
+`connect_timeout` bounds the dial (10 s by default) and `request_timeout` puts a
+deadline on every unary RPC (opt-in, no default). An expired deadline raises
+`RociaDbStatusError` with `code == grpc.StatusCode.DEADLINE_EXCEEDED`, and is
+**per attempt** (the retry after `UNAUTHENTICATED` gets a fresh one). File
+transfers are deliberately not covered; bound those with `asyncio.timeout`.
+
+## Documents
+
+```python
+await client.put_document(
+    tenant_id, collection, document_id, value, options
+)  # complete replacement
+await client.get_document(tenant_id, collection, document_id, decoder=...)
+await client.delete_document(tenant_id, collection, document_id, options)  # idempotent
+await client.list_documents(tenant_id, collection, limit, cursor)
+await client.search_documents(tenant_id, collection, field, value, limit, cursor)
+await client.query_documents(tenant_id, collection, filters, sort, limit, cursor)
+await client.list_collections(tenant_id, limit, cursor)
+```
+
+- `put_document` replaces the whole body — there is no merge. Read, change and
+  write back to update part of a document.
+- With a `node_binding`, the node `"{label}:{document_id}"` carrying
+  `{"collection", "id"}` is upserted after the document. The two writes are **not
+  atomic**; replaying the call is safe.
+- Deletes are idempotent: deleting a missing document succeeds, so a wrong id is
+  not reported.
+- `ids[i]` is the id `items[i]` is stored under — the only way to learn it for a
+  document whose JSON does not repeat it. It is empty from a server older than
+  1.0.0.
+- `total_count` is free on `list_documents`, a count of matching index entries
+  on `search_documents`, and **expensive** on `query_documents` (the server
+  filters the whole candidate set): cache it rather than polling.
+
+```python
+from rociadb_sdk import (
+    DocumentQueryFilter as Filter,
+    DocumentQueryOperator as Op,
+    DocumentQuerySort as Sort,
+    DocumentQuerySortDirection as Direction,
+)
+
+page = await client.query_documents(
+    "tenant-1",
+    "products",
+    [Filter("category", Op.EQ, ["tools"]), Filter("label", Op.CONTAINS, ["wid"])],
+    [Sort("price", Direction.ASC)],
+    50,
+)
+```
+
+Filters combine with AND; `IN` takes the set to match. A `CONTAINS` term shorter
+than three characters is not indexable, and a query in which no filter is
+indexable is refused with `INVALID_ARGUMENT` — pair a short term with an `EQ` or
+`IN` filter. Results are always tie-broken by document id, so ordering is stable
+across pages.
 
 ## Graph
 
-### Nodes and batches
-
 ```python
-await client.put_node("tenant-1", "catalog", "product:sku-123", product)
-node = await client.get_node("tenant-1", "catalog", "product:sku-123")
+await client.put_node(tenant_id, graph, node_id, value, options)
+await client.get_node(tenant_id, graph, node_id, decoder=...)
+await client.put_nodes(tenant_id, graph, nodes)  # iterable of NodeInput
+await client.add_edge(tenant_id, graph, edge)  # EdgeInput
+await client.add_edges(tenant_id, graph, edges)
+await client.get_edge(tenant_id, graph, edge_id)  # Edge
+await client.delete_edge(tenant_id, graph, edge_id, options)  # idempotent
+await client.neighbors_out(tenant_id, graph, from_id, label, limit, cursor)
+await client.neighbors_in(tenant_id, graph, to_id, label, limit, cursor)
+await client.neighbor_nodes_out(tenant_id, graph, node_id, label, limit, cursor)
+await client.neighbor_nodes_in(tenant_id, graph, node_id, label, limit, cursor)
+await client.get_outgoing_neighbor_nodes(tenant_id, graph, node_id, label)
+await client.get_incoming_neighbor_nodes(tenant_id, graph, node_id, label)
+await client.list_graphs(tenant_id, limit, cursor)
+await client.list_nodes(tenant_id, graph, limit, cursor)
 ```
 
-`put_node`'s payload must encode to a JSON **object** — not a scalar or an
-array — and, like `put_document`, is capped at the server's
-`limits.max_doc_bytes` (2 MiB by default).
-
-```python
-from rociadb_sdk import NodeInput
-
-await client.put_nodes(
-    "tenant-1",
-    "catalog",
-    [
-        NodeInput(node_id="product:sku-124", value={**product, "sku": "sku-124"}),
-        NodeInput(node_id="group:featured", value={"title": "Featured"}),
-    ],
-)
-```
-
-Batch helpers (`put_nodes`, `add_edges`, and the neighbor-node helpers below)
-issue at most `CONCURRENT_REQUESTS` (10) requests concurrently. They are not
-atomic: if one item fails, earlier items may already have been stored, and
-every other already-dispatched call in the batch is cancelled rather than
-left to run to completion. Retry a failed batch by reusing the same
-`request_id` values on each item — see
-[Idempotence and Retries](#idempotence-and-retries).
-
-### Directed edges and neighbors
-
-An edge goes from one node to another. For `product:sku-123 ->
-group:featured`, the group is an outgoing neighbor of the product, while the
-product is an incoming neighbor of the group.
-
-```python
-await client.add_edge(
-    "tenant-1",
-    "catalog",
-    "membership-1",
-    "product:sku-123",
-    "group:featured",
-    "belongs_to",
-    {"weight": 1},
-)
-
-outgoing = await client.neighbors_out(
-    "tenant-1", "catalog", "product:sku-123", "belongs_to", limit=25
-)
-
-products = await client.get_incoming_neighbor_nodes(
-    "tenant-1", "catalog", "group:featured", "belongs_to"
-)
-
-await client.delete_edge("tenant-1", "catalog", "membership-1")
-```
-
-`add_edge` takes the endpoint node IDs as `from_id`/`to_id` — `from` is a
-reserved word in Python and cannot be used as a parameter name. It fails
-with `NOT_FOUND` if either endpoint does not already exist as a node in
-`graph` — create both endpoint nodes before the edge — and, like
-`put_document` and `put_node`, its JSON payload is capped at the server's
-`limits.max_doc_bytes` (2 MiB by default). `delete_edge` also fails with
-`NOT_FOUND` if the edge itself does not exist; unlike `delete_document`,
-deleting an edge is not idempotent.
-
-`neighbors_out` and `neighbors_in` return one raw `Page[Neighbor]`, each item
-carrying `node_id` and `edge_id`. `get_outgoing_neighbor_nodes` and
-`get_incoming_neighbor_nodes` follow every page internally and load each
-neighbor's JSON node payload with the same bounded concurrency as `put_nodes`
-(both also accept a `decoder` keyword, like `get_node`).
-
-`add_edges(tenant_id, graph, edges)` batches edge creation from a list of
-`EdgeInput` the same way `put_nodes` batches `NodeInput` — see
-[Nodes and batches](#nodes-and-batches) for the concurrency and
-non-atomicity rules shared by every batch helper.
-
-### Discovering graphs and nodes
-
-```python
-graphs = await client.list_graphs("tenant-1")
-nodes = await client.list_nodes("tenant-1", "catalog", limit=100)
-```
-
-Both return a `Page[str]` of names and node IDs. Use `get_node` (with an
-optional `decoder`) to load a payload once the ID is known.
+- `EdgeInput` and `Edge` name the endpoints `from_id` and `to_id` (`from` is a
+  Python keyword).
+- A `(from, label, to)` triplet designates at most one edge: a second edge id on
+  a taken triplet fails with `ALREADY_EXISTS`; reusing an edge id on its own
+  triplet replaces its properties.
+- `get_edge` returns the same fields `add_edge` takes, so an edge can be read and
+  written back. Its JSON is normalized on write (sorted keys, no whitespace).
+- `put_nodes` / `add_edges` run at most ten RPCs at once, encode every payload
+  before sending anything, and keep writes to the same id in order. They are
+  **not atomic**: the first failure cancels the calls in flight and is raised.
+- `neighbor_nodes_out` / `neighbor_nodes_in` fetch one neighbor page and the node
+  payload of each neighbor on it (ten at a time, order preserved): the cost is
+  bounded by `limit`. `get_outgoing_neighbor_nodes` /
+  `get_incoming_neighbor_nodes` walk **every** page first — unbounded, so prefer
+  the paged form for a node whose degree you do not control.
 
 ## Files
 
-Three levels of upload help exist, from most to least hand-holding:
-`upload_file` (buffers the whole file in memory, computes the checksum for
-you), `upload_file_chunked` (streams arbitrarily-sized chunks without
-buffering the whole file — you supply the checksum, but it still re-chunks
-and validates everything else for you), and `upload_file_raw` (a raw
-pass-through — you build every protobuf-backed message yourself, with zero
-validation). The wire contract all three implement is worth understanding
-even if you only ever call `upload_file`.
+### Three upload tiers
 
-### The upload wire contract
-
-`Upload` is a client-streaming RPC:
-
-- **The first message carries the file's metadata** — `tenant_id`, `bucket`,
-  `file_id`, `size_bytes` (the exact total byte count), `content_type`,
-  `checksum`, and `request_id`. Every later message is only read for its
-  `chunk` field; metadata fields on those later messages are ignored.
-- **Chunk size is the client's choice, capped at 1 MiB — not a fixed
-  requirement.** The server stores each chunk verbatim at its position in
-  the stream and, on download, reads chunks back until it has collected
-  `size_bytes` bytes in total — it does not assume any particular chunk size
-  when replaying them. A single message's `chunk` larger than 1 MiB is
-  rejected outright with `INVALID_ARGUMENT`; anything at or under that cap
-  is fine. `upload_file` and `upload_file_chunked` both always emit
-  exactly-1-MiB messages (the last one possibly shorter): 1 MiB is the
-  largest message the server allows, so it is also the fewest possible
-  messages for a given file, and it remains the only chunk size safe
-  against a server older than `1.0.0-rc.16`, which reassembled a download
-  from a guessed chunk count instead of the recorded `size_bytes`. This is
-  also why neither method exposes a chunk-size option.
-- **`checksum` must be exactly 32 raw bytes — a SHA-256 digest.** Any other
-  length, including empty, is rejected with `INVALID_ARGUMENT` before a
-  single chunk is read. The server does not verify that the checksum
-  actually matches the uploaded bytes, only that its length is correct.
-- **The sum of every `chunk`'s bytes across the stream must equal
-  `size_bytes` exactly**, or the server rejects the upload with
-  `INVALID_ARGUMENT` at the end of the stream — this is what makes
-  `size_bytes` a value the SDK, and the server on download, can trust,
-  rather than just a caller-supplied claim.
-- **Re-uploading an existing `file_id` replaces it, with no error for the
-  duplicate** — no separate delete-then-upload dance is required.
-  `download_file`/`stat_file` afterward always serve the newest upload.
-- **Files are capped at the server's `limits.max_file_bytes`** (5 GiB by
-  default, `MAX_FILE_BYTES` in this SDK). `upload_file` and
-  `upload_file_chunked` check this client-side, before any RPC, and raise
-  `RociaDbValidationError` if it is exceeded.
-- **An empty file is valid and common**: it needs exactly one message
-  (metadata only, empty `chunk`) and no data messages. `upload_file` and
-  `upload_file_chunked` both send it automatically.
-- **The file only becomes visible** (in `list_files`, `stat_file`,
-  `download_file`) once the whole stream has been received and validated.
-  An interrupted stream leaves orphaned chunks that a background GC
-  eventually reclaims; the partial file never appears anywhere, so retrying
-  (with a fresh `request_id`) is always safe.
-- **`delete_file` removes a whole file**, regardless of how many chunks it
-  was stored in.
-
-### Buffered files
-
-Use the buffered helpers for reasonably sized objects. `upload_file`
-computes a SHA-256 checksum of `data` automatically when `checksum` is
-omitted:
-
-```python
-payload = b"hello RociaDB"
-
-await client.upload_file(
-    "tenant-1", "assets", "manual.txt", payload, content_type="text/plain; charset=utf-8"
-)
-
-metadata = await client.stat_file("tenant-1", "assets", "manual.txt")
-print(metadata.size_bytes, metadata.content_type)
-print(metadata.checksum.hex())  # sha256 hex
-
-data = await client.download_file("tenant-1", "assets", "manual.txt")
-await client.delete_file("tenant-1", "assets", "manual.txt")
-```
-
-`metadata.checksum` is the raw 32-byte digest; hex-encode it for display or
-comparison, as shown above. If you already have a checksum computed
-elsewhere, pass it as `checksum=...` instead — it must be exactly 32 bytes,
-checked before any network call.
-
-### Uploading from a stream without buffering the whole file
-
-`upload_file_chunked` avoids holding the complete object in memory. The
-caller must know the total upload size **and a precomputed SHA-256
-checksum** before starting the RPC — unlike `upload_file`, it cannot hash
-the data for you, because the checksum has to travel on the first message,
-before the SDK has read anything from your source:
+| Method | What it does |
+| --- | --- |
+| `upload_file(t, b, f, data, options)` | In-memory `bytes`. Chunked at 1 MiB, SHA-256 computed unless `options.checksum` gives it, checked against `max_file_bytes`, and replayed once on `UNAUTHENTICATED` under the same `request_id`. |
+| `upload_file_chunked(t, b, f, chunks, options)` | Assisted streaming from an iterable or async iterable of `bytes` of any piece size. Re-chunked to 1 MiB, never more than one chunk buffered, total checked against `options.size_bytes`; you supply the 32-byte `options.checksum`. |
+| `upload_file_stream(requests)` | Raw escape hatch: every `UploadRequest` goes on the wire as given — no re-chunking, no validation, no generated `request_id`. You own the whole contract. |
 
 ```python
 import hashlib
-from pathlib import Path
+import os
+from rociadb_sdk import FileStreamUploadOptions
 
-source = Path("large.bin")
-size_bytes = source.stat().st_size
+path = "video.mp4"
+digest = hashlib.sha256()
+with open(path, "rb") as f:
+    for piece in iter(lambda: f.read(1 << 20), b""):
+        digest.update(piece)
 
-hasher = hashlib.sha256()
-with source.open("rb") as f:
-    for block in iter(lambda: f.read(65536), b""):
-        hasher.update(block)
-checksum = hasher.digest()
-
-
-def read_chunks():
-    with source.open("rb") as f:
-        while True:
-            block = f.read(65536)
-            if not block:
-                return
-            yield block
-
-
-await client.upload_file_chunked(
-    "tenant-1", "assets", "large.bin", size_bytes, checksum, read_chunks()
-)
-
-with open("downloaded.bin", "wb") as out:
-    async for chunk in client.download_file_stream("tenant-1", "assets", "large.bin"):
-        out.write(chunk)
-```
-
-`chunks` may be a sync `Iterable[bytes]` or an `AsyncIterable[bytes]`, and
-its pieces may be any size — `read_chunks()` above yields 64 KiB blocks —
-because `upload_file_chunked` re-buffers internally and only ever writes 1
-MiB per outgoing message, per
-[The upload wire contract](#the-upload-wire-contract) above. `download_file_stream`
-is an async generator: iterate it directly with `async for`, no `await` on
-the call itself.
-
-Porting upload code from the Rust or TypeScript SDK by method name alone is
-unsafe here: neither `upload_file_chunked`'s nor `upload_file_raw`'s
-counterpart in those SDKs is the method whose name looks closest — see
-[Parity with the Other SDKs](#parity-with-the-other-sdks) for the naming
-table before translating upload calls between SDKs.
-
-### Raw streaming upload escape hatch
-
-`upload_file_raw` passes every message straight through to the gRPC call
-exactly as given — **no re-chunking, no checksum validation, and no
-distinction between the first message and the rest.** You are fully
-responsible for the wire contract described in
-[The upload wire contract](#the-upload-wire-contract) above.
-
-```python
-import hashlib
-from uuid import uuid4
-
-from rociadb_sdk import RawUploadMessage
-
-
-async def raw_upload():
-    payload = b"hello RociaDB"
-    yield RawUploadMessage(
-        tenant_id="tenant-1",
-        bucket="assets",
-        file_id="manual.txt",
-        size_bytes=len(payload),
-        content_type="text/plain",
-        checksum=hashlib.sha256(payload).digest(),
-        chunk=payload,
-        request_id=f"upload_file:{uuid4()}",
+with open(path, "rb") as f:
+    await client.upload_file_chunked(
+        "tenant-1",
+        "media",
+        "video.mp4",
+        iter(lambda: f.read(64 * 1024), b""),
+        FileStreamUploadOptions(os.path.getsize(path), digest.digest(), content_type="video/mp4"),
     )
-    # A larger file would yield further RawUploadMessage instances here,
-    # chunk <= 1 MiB each. Every field is required by the dataclass, but the
-    # server only reads the non-chunk fields off the first message, so later
-    # messages can repeat placeholder values for them.
-
-
-await client.upload_file_raw(raw_upload())
 ```
 
-Getting the chunk *size* wrong here fails fast with `INVALID_ARGUMENT`
-rather than silently corrupting a later download — but a wrong `size_bytes`
-total, or a `checksum` that does not actually match the bytes (the server
-only checks its length, never its content), can still slip through as an
-upload that looks successful while carrying bad data. Prefer `upload_file`
-or `upload_file_chunked` above unless you specifically need to hand-build
-the message stream.
+`upload_file_chunked` agrees with the server about what happened: a source with
+more bytes than declared, or fewer, raises `RociaDbValidationError`, and one that
+raises becomes `RociaDbIoError` — and in every case the call is cancelled, so
+**nothing is published**. A source that raises after its last declared byte was
+read is forgiven (with a warning) and the upload completes.
 
-### Discovering buckets and files
+`timestamps=FileTimestamps(created_at, updated_at)` records a file's dates instead
+of the time of the upload — a restore, or a copy between installations. Both must
+be RFC 3339; a `FileMetadata`'s timestamps can be passed straight in. Leave it
+unset for a new file.
+
+Replacing a `file_id` is atomic: a download that starts before the commit serves
+the old version, one that starts after serves the new one, never a mix.
+
+### Downloads
+
+| Method | Bounded by | Verified |
+| --- | --- | --- |
+| `await download_file_stream(t, b, f)` → async iterator of `bytes` | one chunk | no |
+| `download_file(t, b, f)` → `bytes` | **nothing** | no |
+| `download_file_verified(t, b, f)` → `bytes` | the stored size | yes |
+| `download_file_verified_to(t, b, f, writer)` → bytes written | one chunk | yes |
 
 ```python
-buckets = await client.list_buckets("tenant-1")
-files = await client.list_files("tenant-1", "assets", limit=100)
+import os
+
+with open("report.pdf.part", "wb") as out:
+    await client.download_file_verified_to("tenant-1", "docs", "report.pdf", out)
+os.replace("report.pdf.part", "report.pdf")
 ```
+
+The verified downloads stat the file first, then check the byte count
+(`RociaDbSizeMismatchError`, raised the moment it overshoots) and the SHA-256
+(`RociaDbChecksumMismatchError`). They prove the bytes received are the bytes the
+uploader **declared** — the server never checks a checksum against the payload —
+so they catch storage corruption and truncation, not an uploader whose digest was
+wrong to begin with. `download_file_verified_to` takes anything with a
+`write(bytes)` method, sync or async (a binary file, an `asyncio.StreamWriter`
+whose `drain()` it awaits, an async file); it calls `flush()` when present and
+never closes it. Since a digest is only known at the last byte, **a failed
+verification has already written bytes** — write to a temporary name and rename on
+success.
+
+`download_file_stream`'s opening call is replayed once on `UNAUTHENTICATED`, and a
+missing file fails when it is awaited. Wrap the iterator in
+`contextlib.aclosing(...)` to cancel the transfer when you stop early.
+
+### Metadata and listing
+
+`stat_file` returns `FileMetadata`: `size_bytes`, `content_type`, `checksum`, and
+`created_at` / `updated_at` as `FileTimestamp`. Nothing in the contract states
+the timestamps' format, so they are kept raw — `as_str()` — and parsed on demand
+as RFC 3339: `to_datetime()` (an aware UTC `datetime`, microsecond precision) or
+`unix_nanos()`. An unreadable value fails the accessor with `RociaDbDecodeError`,
+never the `stat_file` call. `list_buckets`, `list_files` and `delete_file`
+(idempotent) complete the service.
 
 ## Tenants
 
-`list_tenants` is the only RPC that takes no `tenant_id`: it enumerates
-every tenant known to the deployment (the registry is filled in implicitly —
-a tenant appears the first time any RPC mentions it). It lives on its own
-service so a dedicated authorization policy could be attached to it
-independently of the data-plane services; today, any authenticated client
-can call it, including a read-only one. The one credential that cannot is an
-admin-scoped token — like every other RPC, it gets `PERMISSION_DENIED` (see
-[Authentication](#authentication)).
+`list_tenants(limit, cursor)` lists the tenant ids known to the deployment. It is
+not scoped to a tenant and not access-controlled: any authenticated token can
+call it.
 
-```python
-from typing import Optional
+## Transport and TLS
 
-cursor: Optional[str] = None
-while True:
-    page = await client.list_tenants(limit=100, cursor=cursor)
-    for tenant_id in page.items:
-        print(tenant_id)
-    if page.next_cursor is None:
-        break
-    cursor = page.next_cursor
-```
-
-## Idempotence and Retries
-
-Every mutating call creates a unique request ID by default. When retrying an
-operation after a timeout, pass the same `request_id` so the server can
-recognize the attempt as the same logical mutation instead of applying it
-twice:
-
-```python
-from uuid import uuid4
-
-request_id = str(uuid4())
-await client.put_document("tenant-1", "products", "sku-123", product, request_id=request_id)
-```
-
-A `request_id` is scoped to `(tenant_id, operation, request_id)` — replaying
-the same value against a *different* operation is not treated as the same
-mutation. Reusing a `put_document` call's `request_id` on a later
-`delete_document` call, for instance, does not cancel or replace the earlier
-write; it is simply a different idempotency key. Markers expire after the
-server's `gc.request_ttl_secs` (24 hours by default); a retry older than
-that window executes again rather than being deduplicated.
-
-Every mutating method except the raw upload escape hatch takes `request_id`
-as an optional keyword argument, defaulting to an auto-generated value if
-omitted; `put_nodes` and `add_edges` read it off each `NodeInput`/`EdgeInput`
-item instead, one per batch entry. `upload_file_raw` has no such default —
-each `RawUploadMessage` carries its own `request_id` explicitly.
-
-## Error Handling
-
-All SDK failures raise a subclass of `RociaDbError`. Catching the base class
-covers everything; catching a specific subclass narrows to one cause:
-
-| Exception | Meaning |
-|---|---|
-| `RociaDbStatusError` | A gRPC call returned a non-OK status. Carries `operation`, `code` (a `grpc.StatusCode`), `reason` (the server's `reason` trailing metadata, finer-grained than `code` alone), and `grpc_error` (the original `grpc.aio.AioRpcError`). |
-| `RociaDbConnectionError` | Failed to connect to, or configure, the endpoint — invalid host, TLS setup, connection refused, missing auth configuration, a non-positive connect timeout. |
-| `RociaDbAuthError` | Failed to obtain or refresh the OAuth2 bearer token. |
-| `RociaDbEncodeError` | Failed to JSON-encode a document, node, or edge payload before sending it. Carries `context`. |
-| `RociaDbDecodeError` | Failed to JSON-decode a payload received from the server. Carries `context`. |
-| `RociaDbValidationError` | A client-side rule was rejected before any network call — a non-positive page `limit`, a checksum of the wrong length, a file size out of bounds, a partial `node_label`/`node_graph` pair, and so on. |
-
-Only `RociaDbStatusError` ever carries a gRPC `code`/`reason`; the other
-subclasses are always raised client-side, before any RPC. Narrow on the
-exception type first to handle a whole category (every validation error
-alike, say), and on `code`/`reason` for gRPC-specific branching:
+RociaDB does not implement TLS itself: the server listens in plaintext, and in
+production TLS terminates at a reverse proxy in front of it. Connect to that
+proxy with `https://` (typically port 443); the proxy must speak HTTP/2 end to
+end, or every call fails, usually with `UNAVAILABLE`.
 
 ```python
 import grpc
 
-from rociadb_sdk import RociaDbStatusError
-
-try:
-    await client.get_document("tenant-1", "products", "missing")
-except RociaDbStatusError as error:
-    if error.code == grpc.StatusCode.NOT_FOUND:
-        print("document does not exist")
-    else:
-        raise
+client = await (
+    RociaDbBuilder()
+    .host("https://rociadb.internal:443")
+    .tls_config(grpc.ssl_channel_credentials(root_certificates=private_ca_pem))
+    .http2_keep_alive(30.0, 5.0)  # through a NAT or load balancer
+    .connect_timeout(3.0)
+    .request_timeout(10.0)
+    .max_decoding_message_size(16 << 20)  # above grpc's 4 MiB default
+    .max_file_bytes(1 << 30)  # refuse uploads over 1 GiB locally
+    .build()
+)
 ```
 
-Catch the `RociaDbError` base instead of a specific subclass for a
-catch-all across every possible SDK failure.
+The host accepts a scheme, a hostname and a port, nothing else: a path, query
+string or fragment is a `RociaDbConfigError` rather than silently dropped. TLS
+only applies to an `https://` host. `build_with_channel(channel)` builds a client
+on a `grpc.aio.Channel` you created (a custom target, a Unix socket, an
+in-process test server): auth, `request_timeout` and `max_file_bytes` still
+apply, the channel's own settings stand, and `close()` leaves it open. Set the
+message size limit on that channel (`grpc.max_receive_message_length`):
+`max_decoding_message_size` is refused there with `RociaDbConfigError`, since
+grpc only reads it from the channel.
 
-| gRPC `code` | `reason` | When |
-|---|---|---|
-| `INVALID_ARGUMENT` | `invalid_argument` | Missing/malformed field, `limit` out of bounds, unreadable cursor, invalid JSON |
-| `NOT_FOUND` | `not_found` | Document, node, edge, or file does not exist |
-| `ALREADY_EXISTS` | `already_exists` | A uniqueness conflict |
-| `PERMISSION_DENIED` | `permission_denied` | Insufficient scope — see [Authentication](#authentication) |
-| `UNAUTHENTICATED` | `unauthenticated` | Token missing, expired, malformed, or from another issuer — see [Authentication](#authentication) |
-| `INTERNAL` | `internal` | Storage-layer failure |
-
-`error.is_unauthenticated()` and `error.is_permission_denied()` are
-shorthands for checking `code` against those two values; they are defined
-on the `RociaDbError` base (returning `False`) so either is safe to call on
-any caught error, as shown in [Authentication](#authentication).
-
-## API Coverage
-
-| Service | RPC | SDK method |
-|---|---|---|
-| Document | `PutDoc` | `put_document`, `create_document` |
-| Document | `GetDoc` | `get_document` |
-| Document | `DeleteDoc` | `delete_document` |
-| Document | `FindByField` | `find_documents_by_field` |
-| Document | `ListDoc` | `list_documents` |
-| Document | `QueryDoc` | `query_documents` |
-| Document | `ListCollections` | `list_collections` |
-| Graph | `PutNode` | `put_node`, `put_nodes` |
-| Graph | `GetNode` | `get_node` |
-| Graph | `AddEdge` | `add_edge`, `add_edges` |
-| Graph | `DeleteEdge` | `delete_edge` |
-| Graph | `NeighborsOut` | `neighbors_out`, `get_outgoing_neighbor_nodes` |
-| Graph | `NeighborsIn` | `neighbors_in`, `get_incoming_neighbor_nodes` |
-| Graph | `ListGraphs` | `list_graphs` |
-| Graph | `ListNodes` | `list_nodes` |
-| File | `Upload` | `upload_file`, `upload_file_chunked`, `upload_file_raw` |
-| File | `Download` | `download_file`, `download_file_stream` |
-| File | `Stat` | `stat_file` |
-| File | `Delete` | `delete_file` |
-| File | `ListBuckets` | `list_buckets` |
-| File | `ListFiles` | `list_files` |
-| Tenant | `ListTenants` | `list_tenants` |
-
-## Parity with the Other SDKs
-
-This SDK, the Rust SDK
-([`rociadb-core-sdk-rust`](https://github.com/RociaDBSebastienS/rociadb-core-sdk-rust)),
-and the TypeScript SDK
-([`rociadb-core-sdk-ts`](https://github.com/RociaDBSebastienS/rociadb-core-sdk-ts))
-cover the same 22 RPCs against the same server and are maintained to the
-same standard: **every capability available in one is available in all
-three.** None imitates another's syntax — this package stays
-snake_case/exception-idiomatic Python, the Rust crate stays
-snake_case/`Result`-idiomatic Rust, the TypeScript package stays
-camelCase/`Promise`-idiomatic TypeScript — but a piece of client code should
-always have a mechanical translation from any one SDK to either of the
-others. Parity is about what you can *do*, not about identical method
-names. Because this SDK and the Rust SDK both use snake_case, most method
-names already match character for character between them (`put_nodes`,
-`get_outgoing_neighbor_nodes`, `list_documents`, and so on); translating to
-or from the TypeScript SDK is usually just the camelCase transform
-(`putNodes`, `getOutgoingNeighborNodes`, `listDocuments`). The handful of
-places where a name does **not** translate mechanically are the naming
-table below.
-
-| Capability | Python (this SDK) | Rust | TypeScript | Note |
-|---|---|---|---|---|
-| Assisted streaming upload — re-chunks to the 1 MiB wire contract, validates the total, caller supplies the checksum | `upload_file_chunked` | `upload_file_chunked` | `uploadFileStream` | Python reuses Rust's unambiguous name. **Names do not correspond to TypeScript's `uploadFileStream`** — see the naming trap below. |
-| Raw streaming upload — zero validation, caller builds every message | `upload_file_raw` | `upload_file_stream` | `uploadFileRaw` | Python reuses TypeScript's unambiguous name. **This is Rust's `upload_file_stream`, the mirror image of the row above.** |
-| Idempotency key scoped to a `create_document`/`createDocument` call's document write only (the graph node binding keeps its own auto-generated key) | `create_document(..., request_id=...)` — a keyword argument | `create_document_with_request_id` — a sibling method | `createDocument(..., { requestId })` — an options-object field | Same capability, three idiomatic shapes for an optional named argument in each language. |
-| Releasing the connection and any cached auth state | `close()` / `async with` (owns its channel outright; must not be reused after) | Drop the last live `RociaDbClient` clone (`Clone` + one shared channel; no method) | `close()` (owns its channel outright, same model as Python) | Rust's ownership model shares one channel across every clone, so there is no explicit release method to call — dropping the last clone is the release point. |
-| Marking the cached token stale without blocking on a refresh | `invalidate_auth_token()` — wakes a background refresh task; the cached token is still used until that refresh completes | `invalidate_auth_token()` / `TokenManager::request_refresh` — same background-task design | `invalidateToken()` — synchronously drops the cached token; the next call fetches inline | Python mirrors Rust's background-refresh design (see [Authentication](#authentication)) rather than TypeScript's on-demand-near-expiry design, so the *method name* matches Rust while the *exact timing* differs from TypeScript's synchronous drop. |
-| Discriminating why an error happened | `RociaDbError` subclass hierarchy — `isinstance`/`except` on `RociaDbStatusError`, `RociaDbConnectionError`, etc. | `RociaDbError` — a `match`-able enum: `Status { .. }` / `Connection { .. }` / ... | `RociaDbError` — one class with a `kind: "status" \| "connection" \| ...` field | Three idiomatic shapes for the same closed set of six causes: a subclass hierarchy, a sum type, and a discriminated union. |
-| Escape hatch to the raw generated protobuf/gRPC types, to build a custom client against the same `.proto` | *(none — `rociadb_sdk._pb` is private; every public method returns this package's own dataclasses)* | the `pb` module (`#[doc(hidden)] pub mod pb`; a few generated types are re-exported individually at the crate root) | the `rocia-db-sdk/proto` subpath export | Python deliberately keeps its generated stubs fully private — there is no equivalent escape hatch in this SDK by design. |
-
-**The upload naming trap, spelled out:** `upload_file_chunked` (this SDK,
-same name as Rust) and `uploadFileStream` (TypeScript) are the *same*
-capability — the middle tier that re-chunks and validates for you (see
-[Uploading from a stream without buffering the whole file](#uploading-from-a-stream-without-buffering-the-whole-file)).
-`upload_file_raw` (this SDK, same name as TypeScript) and `upload_file_stream`
-(Rust) are also the *same* capability — the raw, zero-validation escape
-hatch (see [Raw streaming upload escape hatch](#raw-streaming-upload-escape-hatch)).
-`upload_file_chunked` and `upload_file_stream` are **not** each other's
-counterpart despite the near-identical name: reading either name in
-isolation and guessing at the other SDK's equivalent by ear silently swaps
-which tier you land on. Always cross-check against the table above.
-
-Two capabilities are intentionally kept on one or two sides without a
-mirror everywhere: `ApiKeyInterceptor` (Rust only — it validates an
-*incoming* API key, so it serves building a server or a test double, not
-talking to RociaDB, which puts it out of scope for any client SDK), and
-having both a fluent `RociaDbBuilder` and a direct one-call constructor
-(`RociaDbClient.connect`) — Python and TypeScript
-both offer this pair; Rust offers only the builder, since a second entry
-point there would add an API to maintain for no new capability.
-
-## Development and Testing
-
-The project is managed with [uv](https://docs.astral.sh/uv/). From a clone
-of this repository:
+## Development
 
 ```bash
 uv sync
-uv run --python 3.10 pytest -q
-uv run --python 3.14 pytest -q      # repeat for 3.11, 3.12, 3.13 as needed
-uv run --python 3.10 ruff check .
-uv run --python 3.10 ruff format --check .
-uv run --python 3.10 mypy
+uv run ruff check && uv run ruff format --check
+uv run mypy
+uv run pytest
+bash scripts/check-proto.sh
 ```
 
-The protobuf/gRPC stubs under `src/rociadb_sdk/_pb/` are generated, vendored
-code — never edit them by hand. After changing `proto/upstream/v1/upstream.proto`
-(itself a byte-identical copy of the server's `.proto` file, never edited
-independently), regenerate them with:
+`pytest` runs the unit tests and the integration suite, which drives the real
+client against an in-process gRPC server and a mock OAuth2 identity provider
+(`tests/support/`), both bound to `127.0.0.1` — nothing needs to be installed or
+running.
 
-```bash
-uv run --python 3.10 python scripts/generate_proto.py
-```
+`proto/upstream/v1/upstream.proto` is never edited here: it is copied byte for
+byte from [`rociadb-sdks`](https://github.com/RociaDB/rociadb-sdks) for the
+version in `proto/CONTRACT`, and `scripts/check-proto.sh` (also run in CI) fails
+if the copy drifts. After adopting a new contract, regenerate the stubs with
+`uv run python scripts/generate_proto.py`, then `uv run ruff format src`.
 
-Licensed under Apache-2.0.
+Version numbers follow the policy shared by every RociaDB SDK, in
+[`rociadb-sdks/VERSIONING.md`](https://github.com/RociaDB/rociadb-sdks/blob/main/VERSIONING.md):
+`MAJOR.MINOR` names a feature set defined there, and a `PATCH` release carries
+fixes only — never an addition or a change in behaviour.
+
+Copyright 2026 RociaDB SAS. Licensed under Apache-2.0.

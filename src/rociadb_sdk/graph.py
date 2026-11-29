@@ -1,74 +1,67 @@
-"""GraphService RPC methods: node/edge CRUD, neighbor listing, and neighbor hydration."""
+"""GraphService methods: nodes, edges, neighbors, and neighbor hydration."""
 
 from __future__ import annotations
 
-from typing import Any, Callable, Iterable, List, Literal, Optional, TypeVar, overload
+import logging
+from typing import Any, Callable, Dict, Iterable, List, Literal, Optional, Set, TypeVar, overload
 from uuid import uuid4
 
-from rociadb_sdk._pagination import _next_pagination_cursor, _optional_cursor, _page_request
+from rociadb_sdk._core import CONCURRENT_REQUESTS, _ClientCore, _run_bounded
+from rociadb_sdk._pagination import (
+    DEFAULT_PAGE_SIZE,
+    _next_pagination_cursor,
+    _optional_cursor,
+    _page_request,
+)
 from rociadb_sdk._pb.upstream.v1 import upstream_pb2 as pb
-from rociadb_sdk._pb.upstream.v1 import upstream_pb2_grpc as rpc
-from rociadb_sdk.errors import _call, _decode_json, _encode_json
-from rociadb_sdk.types import EdgeInput, Neighbor, NeighborNode, NodeInput, Page
+from rociadb_sdk.errors import _decode_json, _encode_json
+from rociadb_sdk.types import Edge, EdgeInput, Neighbor, NeighborNode, NodeInput, Page, WriteOptions
 
 T = TypeVar("T")
+_logger = logging.getLogger("rociadb_sdk")
 
-#: Fixed page size used internally while following neighbor pages for hydration,
-#: independent of the caller's own pagination choices elsewhere.
-_NEIGHBOR_HYDRATION_PAGE_SIZE = 50
+#: Page size used while walking every neighbor page.
+_NEIGHBOR_PAGE_SIZE = 50
 
 
 def _neighbor_page(response: Any) -> Page[Neighbor]:
-    items = [Neighbor(node_id=item.node_id, edge_id=item.edge_id) for item in response.neighbors]
-    return Page(items=items, next_cursor=_optional_cursor(response.page.next_cursor))
+    return Page(
+        items=[Neighbor(node_id=n.node_id, edge_id=n.edge_id) for n in response.neighbors],
+        next_cursor=_optional_cursor(response.page.next_cursor),
+    )
 
 
-class _GraphMixin:
-    _graph: rpc.GraphServiceStub
+def _put_node_request(tenant_id: str, graph: str, node: NodeInput) -> pb.PutNodeRequest:
+    return pb.PutNodeRequest(
+        tenant_id=tenant_id,
+        graph=graph,
+        node_id=node.node_id,
+        json=_encode_json(node.value, "node json"),
+        request_id=node.request_id or f"put_node:{uuid4()}",
+    )
 
-    async def put_node(
-        self,
-        tenant_id: str,
-        graph: str,
-        node_id: str,
-        value: Any,
-        *,
-        request_id: Optional[str] = None,
-    ) -> None:
-        """Create or replace one graph node using its complete node id (e.g. "product:42").
 
-        `request_id` defaults to ``f"put_node:{uuid4()}"`` when omitted.
-        """
-        await _call(
-            "PutNode",
-            self._graph.PutNode(
-                pb.PutNodeRequest(
-                    tenant_id=tenant_id,
-                    graph=graph,
-                    node_id=node_id,
-                    json=_encode_json(value, "node json"),
-                    request_id=request_id if request_id is not None else f"put_node:{uuid4()}",
-                )
-            ),
-        )
+def _add_edge_request(tenant_id: str, graph: str, edge: EdgeInput) -> pb.AddEdgeRequest:
+    return pb.AddEdgeRequest(
+        tenant_id=tenant_id,
+        graph=graph,
+        edge_id=edge.edge_id,
+        to=edge.to_id,
+        label=edge.label,
+        json=_encode_json(edge.value, "edge json"),
+        request_id=edge.request_id or f"add_edge:{uuid4()}",
+        **{"from": edge.from_id},
+    )
 
-    async def put_nodes(self, tenant_id: str, graph: str, nodes: Iterable[NodeInput]) -> None:
-        """Upsert a batch of nodes with at most `CONCURRENT_REQUESTS` calls in flight.
 
-        Duplicate `node_id`s are not merged - each `NodeInput` becomes its own `PutNode`
-        call. Not atomic: stops, and cancels the other in-flight calls, on the first
-        failure. Every item carries its own idempotency key (defaulted the same way as
-        `put_node` when omitted), so replaying the same batch after a failure is safe.
-        """
-        from rociadb_sdk.client import CONCURRENT_REQUESTS, _run_bounded
+def _group_preserving_order(requests: List[Any], key: Callable[[Any], str]) -> List[List[Any]]:
+    groups: Dict[str, List[Any]] = {}
+    for request in requests:
+        groups.setdefault(key(request), []).append(request)
+    return list(groups.values())
 
-        async def worker(node: NodeInput) -> None:
-            await self.put_node(
-                tenant_id, graph, node.node_id, node.value, request_id=node.request_id
-            )
 
-        await _run_bounded(list(nodes), CONCURRENT_REQUESTS, worker)
-
+class _GraphMixin(_ClientCore):
     @overload
     async def get_node(self, tenant_id: str, graph: str, node_id: str) -> Any: ...
     @overload
@@ -81,85 +74,138 @@ class _GraphMixin:
         graph: str,
         node_id: str,
         *,
-        decoder: Optional[Callable[[Any], T]] = None,
+        decoder: Optional[Callable[[Any], Any]] = None,
     ) -> Any:
-        """Fetch and JSON-decode one graph node."""
-        response = await _call(
-            "GetNode",
-            self._graph.GetNode(
-                pb.GetNodeRequest(tenant_id=tenant_id, graph=graph, node_id=node_id)
-            ),
-        )
-        value = _decode_json(response.json, "node json")
+        """Fetch one node's properties and decode them. An unknown node is
+        ``NOT_FOUND``."""
+        value = await self._get_node(tenant_id, graph, node_id, "failed to load node", "node json")
         return decoder(value) if decoder is not None else value
 
-    async def add_edge(
+    @overload
+    async def get_edge(self, tenant_id: str, graph: str, edge_id: str) -> Edge[Any]: ...
+    @overload
+    async def get_edge(
+        self, tenant_id: str, graph: str, edge_id: str, *, decoder: Callable[[Any], T]
+    ) -> Edge[T]: ...
+    async def get_edge(
         self,
         tenant_id: str,
         graph: str,
         edge_id: str,
-        from_id: str,
-        to_id: str,
-        label: str,
-        value: Any,
         *,
-        request_id: Optional[str] = None,
-    ) -> None:
-        """Create or replace one directed edge and its JSON payload.
-
-        The server returns `NOT_FOUND` if `from_id` or `to_id` is not an existing node
-        in `graph`: create both endpoint nodes before adding an edge between them.
-        `request_id` defaults to a bare ``str(uuid4())`` (no prefix) when omitted.
-        """
-        request = pb.AddEdgeRequest(
-            tenant_id=tenant_id,
-            graph=graph,
-            edge_id=edge_id,
-            to=to_id,
-            label=label,
-            json=_encode_json(value, "edge json"),
-            request_id=request_id if request_id is not None else str(uuid4()),
-            **{"from": from_id},
+        decoder: Optional[Callable[[Any], Any]] = None,
+    ) -> Edge[Any]:
+        """Fetch one edge: its endpoints, label and decoded properties - the same
+        fields `add_edge` takes. An unknown edge is ``NOT_FOUND``."""
+        _logger.debug(
+            "loading graph edge tenant_id=%r graph=%r edge_id=%r", tenant_id, graph, edge_id
         )
-        await _call("AddEdge", self._graph.AddEdge(request))
+        response = await self._unary(
+            "failed to load edge",
+            self._graph.GetEdge,
+            pb.GetEdgeRequest(tenant_id=tenant_id, graph=graph, edge_id=edge_id),
+        )
+        value = _decode_json(response.json, "edge json")
+        return Edge(
+            edge_id=edge_id,
+            from_id=getattr(response, "from"),
+            to_id=response.to,
+            label=response.label,
+            value=decoder(value) if decoder is not None else value,
+        )
+
+    async def put_node(
+        self,
+        tenant_id: str,
+        graph: str,
+        node_id: str,
+        value: Any,
+        options: Optional[WriteOptions] = None,
+    ) -> None:
+        """Create or replace one node, by its complete node id."""
+        options = options or WriteOptions()
+        _logger.debug(
+            "upserting graph node tenant_id=%r graph=%r node_id=%r", tenant_id, graph, node_id
+        )
+        request = _put_node_request(
+            tenant_id, graph, NodeInput(node_id=node_id, value=value, request_id=options.request_id)
+        )
+        await self._unary("failed to upsert node", self._graph.PutNode, request)
+
+    async def put_nodes(self, tenant_id: str, graph: str, nodes: Iterable[NodeInput]) -> None:
+        """Upsert many nodes, at most `CONCURRENT_REQUESTS` RPCs in flight.
+
+        Every payload is encoded before anything is sent. Writes to the same `node_id`
+        keep their order (the last one wins); distinct ids run concurrently. **Not
+        atomic**: the first failure cancels the calls still in flight and is raised,
+        and the writes that landed stay.
+        """
+        requests = [_put_node_request(tenant_id, graph, node) for node in nodes]
+        _logger.debug(
+            "upserting graph nodes batch tenant_id=%r graph=%r node_count=%d",
+            tenant_id,
+            graph,
+            len(requests),
+        )
+
+        async def worker(group: List[pb.PutNodeRequest]) -> None:
+            for request in group:
+                await self._unary("failed to upsert node", self._graph.PutNode, request)
+
+        groups = _group_preserving_order(requests, lambda request: request.node_id)
+        await _run_bounded(groups, CONCURRENT_REQUESTS, worker)
+
+    async def add_edge(self, tenant_id: str, graph: str, edge: EdgeInput) -> None:
+        """Create or replace one directed edge. A ``(from, label, to)`` triplet
+        designates at most one edge: a second edge id on a taken triplet fails with
+        ``ALREADY_EXISTS``."""
+        request = _add_edge_request(tenant_id, graph, edge)
+        _logger.debug(
+            "upserting graph edge tenant_id=%r graph=%r edge_id=%r from=%r to=%r label=%r",
+            tenant_id,
+            graph,
+            edge.edge_id,
+            edge.from_id,
+            edge.to_id,
+            edge.label,
+        )
+        await self._unary("failed to add edge", self._graph.AddEdge, request)
 
     async def add_edges(self, tenant_id: str, graph: str, edges: Iterable[EdgeInput]) -> None:
-        """Upsert a batch of edges with the same concurrency, ordering, atomicity, and
-        replay-safety contract as `put_nodes`.
-        """
-        from rociadb_sdk.client import CONCURRENT_REQUESTS, _run_bounded
+        """Upsert many edges with the same concurrency, ordering (grouped by `edge_id`)
+        and failure rules as `put_nodes`."""
+        requests = [_add_edge_request(tenant_id, graph, edge) for edge in edges]
+        _logger.debug(
+            "upserting graph edges batch tenant_id=%r graph=%r edge_count=%d",
+            tenant_id,
+            graph,
+            len(requests),
+        )
 
-        async def worker(edge: EdgeInput) -> None:
-            await self.add_edge(
-                tenant_id,
-                graph,
-                edge.edge_id,
-                edge.from_id,
-                edge.to_id,
-                edge.label,
-                edge.value,
-                request_id=edge.request_id,
-            )
+        async def worker(group: List[pb.AddEdgeRequest]) -> None:
+            for request in group:
+                await self._unary("failed to add edge", self._graph.AddEdge, request)
 
-        await _run_bounded(list(edges), CONCURRENT_REQUESTS, worker)
+        groups = _group_preserving_order(requests, lambda request: request.edge_id)
+        await _run_bounded(groups, CONCURRENT_REQUESTS, worker)
 
     async def delete_edge(
-        self, tenant_id: str, graph: str, edge_id: str, *, request_id: Optional[str] = None
+        self, tenant_id: str, graph: str, edge_id: str, options: Optional[WriteOptions] = None
     ) -> None:
-        """Delete one edge by id.
-
-        Unlike `delete_document`, the server returns `NOT_FOUND` for an edge that does
-        not exist rather than treating the delete as idempotent.
-        """
-        await _call(
-            "DeleteEdge",
-            self._graph.DeleteEdge(
-                pb.DeleteEdgeRequest(
-                    tenant_id=tenant_id,
-                    graph=graph,
-                    edge_id=edge_id,
-                    request_id=request_id if request_id is not None else f"delete_edge:{uuid4()}",
-                )
+        """Delete one edge. **Idempotent**: deleting an edge that does not exist
+        succeeds; use `get_edge` when you need to know whether it was there."""
+        options = options or WriteOptions()
+        _logger.debug(
+            "deleting graph edge tenant_id=%r graph=%r edge_id=%r", tenant_id, graph, edge_id
+        )
+        await self._unary(
+            "failed to delete edge",
+            self._graph.DeleteEdge,
+            pb.DeleteEdgeRequest(
+                tenant_id=tenant_id,
+                graph=graph,
+                edge_id=edge_id,
+                request_id=options.request_id or f"delete_edge:{uuid4()}",
             ),
         )
 
@@ -169,11 +215,19 @@ class _GraphMixin:
         graph: str,
         from_id: str,
         label: str,
-        *,
         limit: Optional[int] = None,
         cursor: Optional[str] = None,
     ) -> Page[Neighbor]:
-        """Return one page of outgoing neighbors of `from_id` along `label`."""
+        """One page of the edges leaving `from_id` with `label`."""
+        _logger.debug(
+            "listing outgoing neighbors tenant_id=%r graph=%r from=%r label=%r limit=%s cursor=%r",
+            tenant_id,
+            graph,
+            from_id,
+            label,
+            limit or DEFAULT_PAGE_SIZE,
+            cursor or "",
+        )
         request = pb.NeighborsOutRequest(
             tenant_id=tenant_id,
             graph=graph,
@@ -181,7 +235,9 @@ class _GraphMixin:
             page=_page_request(limit, cursor),
             **{"from": from_id},
         )
-        response = await _call("NeighborsOut", self._graph.NeighborsOut(request))
+        response = await self._unary(
+            "failed to get outgoing neighbors", self._graph.NeighborsOut, request
+        )
         return _neighbor_page(response)
 
     async def neighbors_in(
@@ -190,34 +246,46 @@ class _GraphMixin:
         graph: str,
         to_id: str,
         label: str,
-        *,
         limit: Optional[int] = None,
         cursor: Optional[str] = None,
     ) -> Page[Neighbor]:
-        """Return one page of incoming neighbors of `to_id` along `label`."""
-        response = await _call(
-            "NeighborsIn",
-            self._graph.NeighborsIn(
-                pb.NeighborsInRequest(
-                    tenant_id=tenant_id,
-                    graph=graph,
-                    to=to_id,
-                    label=label,
-                    page=_page_request(limit, cursor),
-                )
+        """One page of the edges arriving at `to_id` with `label`."""
+        _logger.debug(
+            "listing incoming neighbors tenant_id=%r graph=%r to=%r label=%r limit=%s cursor=%r",
+            tenant_id,
+            graph,
+            to_id,
+            label,
+            limit or DEFAULT_PAGE_SIZE,
+            cursor or "",
+        )
+        response = await self._unary(
+            "failed to get incoming neighbors",
+            self._graph.NeighborsIn,
+            pb.NeighborsInRequest(
+                tenant_id=tenant_id,
+                graph=graph,
+                to=to_id,
+                label=label,
+                page=_page_request(limit, cursor),
             ),
         )
         return _neighbor_page(response)
 
     async def list_graphs(
-        self, tenant_id: str, *, limit: Optional[int] = None, cursor: Optional[str] = None
+        self, tenant_id: str, limit: Optional[int] = None, cursor: Optional[str] = None
     ) -> Page[str]:
-        """List the graph names holding at least one node."""
-        response = await _call(
-            "ListGraphs",
-            self._graph.ListGraphs(
-                pb.ListGraphsRequest(tenant_id=tenant_id, page=_page_request(limit, cursor))
-            ),
+        """List the graphs holding at least one node."""
+        _logger.debug(
+            "listing graphs tenant_id=%r limit=%s cursor=%r",
+            tenant_id,
+            limit or DEFAULT_PAGE_SIZE,
+            cursor or "",
+        )
+        response = await self._unary(
+            "failed to list graphs",
+            self._graph.ListGraphs,
+            pb.ListGraphsRequest(tenant_id=tenant_id, page=_page_request(limit, cursor)),
         )
         return Page(
             items=list(response.graphs), next_cursor=_optional_cursor(response.page.next_cursor)
@@ -227,17 +295,22 @@ class _GraphMixin:
         self,
         tenant_id: str,
         graph: str,
-        *,
         limit: Optional[int] = None,
         cursor: Optional[str] = None,
     ) -> Page[str]:
-        """List the node ids stored in one graph."""
-        response = await _call(
-            "ListNodes",
-            self._graph.ListNodes(
-                pb.ListNodesRequest(
-                    tenant_id=tenant_id, graph=graph, page=_page_request(limit, cursor)
-                )
+        """One page of the node ids stored in `graph`."""
+        _logger.debug(
+            "listing graph nodes tenant_id=%r graph=%r limit=%s cursor=%r",
+            tenant_id,
+            graph,
+            limit or DEFAULT_PAGE_SIZE,
+            cursor or "",
+        )
+        response = await self._unary(
+            "failed to list nodes",
+            self._graph.ListNodes,
+            pb.ListNodesRequest(
+                tenant_id=tenant_id, graph=graph, page=_page_request(limit, cursor)
             ),
         )
         return Page(
@@ -245,18 +318,91 @@ class _GraphMixin:
         )
 
     @overload
-    async def get_outgoing_neighbor_nodes(
-        self, tenant_id: str, graph: str, node_id: str, label: str
-    ) -> List[NeighborNode[Any]]: ...
-    @overload
-    async def get_outgoing_neighbor_nodes(
+    async def neighbor_nodes_out(
         self,
         tenant_id: str,
         graph: str,
         node_id: str,
         label: str,
+        limit: Optional[int] = None,
+        cursor: Optional[str] = None,
+    ) -> Page[NeighborNode[Any]]: ...
+    @overload
+    async def neighbor_nodes_out(
+        self,
+        tenant_id: str,
+        graph: str,
+        node_id: str,
+        label: str,
+        limit: Optional[int] = None,
+        cursor: Optional[str] = None,
         *,
         decoder: Callable[[Any], T],
+    ) -> Page[NeighborNode[T]]: ...
+    async def neighbor_nodes_out(
+        self,
+        tenant_id: str,
+        graph: str,
+        node_id: str,
+        label: str,
+        limit: Optional[int] = None,
+        cursor: Optional[str] = None,
+        *,
+        decoder: Optional[Callable[[Any], Any]] = None,
+    ) -> Page[NeighborNode[Any]]:
+        """One `neighbors_out` page, with each neighbor's node payload fetched
+        concurrently (at most ten in flight, order preserved). The work is bounded by
+        `limit`, not by the node's degree; the cursor is the one `neighbors_out`
+        issued."""
+        page = await self.neighbors_out(tenant_id, graph, node_id, label, limit, cursor)
+        items = await self._fetch_neighbor_nodes(tenant_id, graph, page.items, decoder)
+        return Page(items=items, next_cursor=page.next_cursor)
+
+    @overload
+    async def neighbor_nodes_in(
+        self,
+        tenant_id: str,
+        graph: str,
+        node_id: str,
+        label: str,
+        limit: Optional[int] = None,
+        cursor: Optional[str] = None,
+    ) -> Page[NeighborNode[Any]]: ...
+    @overload
+    async def neighbor_nodes_in(
+        self,
+        tenant_id: str,
+        graph: str,
+        node_id: str,
+        label: str,
+        limit: Optional[int] = None,
+        cursor: Optional[str] = None,
+        *,
+        decoder: Callable[[Any], T],
+    ) -> Page[NeighborNode[T]]: ...
+    async def neighbor_nodes_in(
+        self,
+        tenant_id: str,
+        graph: str,
+        node_id: str,
+        label: str,
+        limit: Optional[int] = None,
+        cursor: Optional[str] = None,
+        *,
+        decoder: Optional[Callable[[Any], Any]] = None,
+    ) -> Page[NeighborNode[Any]]:
+        """The incoming counterpart of `neighbor_nodes_out`."""
+        page = await self.neighbors_in(tenant_id, graph, node_id, label, limit, cursor)
+        items = await self._fetch_neighbor_nodes(tenant_id, graph, page.items, decoder)
+        return Page(items=items, next_cursor=page.next_cursor)
+
+    @overload
+    async def get_outgoing_neighbor_nodes(
+        self, tenant_id: str, graph: str, node_id: str, label: str
+    ) -> List[NeighborNode[Any]]: ...
+    @overload
+    async def get_outgoing_neighbor_nodes(
+        self, tenant_id: str, graph: str, node_id: str, label: str, *, decoder: Callable[[Any], T]
     ) -> List[NeighborNode[T]]: ...
     async def get_outgoing_neighbor_nodes(
         self,
@@ -265,12 +411,12 @@ class _GraphMixin:
         node_id: str,
         label: str,
         *,
-        decoder: Optional[Callable[[Any], T]] = None,
+        decoder: Optional[Callable[[Any], Any]] = None,
     ) -> List[NeighborNode[Any]]:
-        """Follow every outgoing-neighbor page of `node_id` and hydrate each neighbor's
-        decoded node payload, with bounded concurrency.
-        """
-        return await self._hydrate_neighbors("out", tenant_id, graph, node_id, label, decoder)
+        """Walk **every** outgoing-neighbor page, then fetch every neighbor's payload.
+        Unbounded: the cost is the node's whole degree. Prefer `neighbor_nodes_out` for
+        a node whose degree you do not control."""
+        return await self._walk_neighbors("out", tenant_id, graph, node_id, label, decoder)
 
     @overload
     async def get_incoming_neighbor_nodes(
@@ -278,13 +424,7 @@ class _GraphMixin:
     ) -> List[NeighborNode[Any]]: ...
     @overload
     async def get_incoming_neighbor_nodes(
-        self,
-        tenant_id: str,
-        graph: str,
-        node_id: str,
-        label: str,
-        *,
-        decoder: Callable[[Any], T],
+        self, tenant_id: str, graph: str, node_id: str, label: str, *, decoder: Callable[[Any], T]
     ) -> List[NeighborNode[T]]: ...
     async def get_incoming_neighbor_nodes(
         self,
@@ -293,55 +433,88 @@ class _GraphMixin:
         node_id: str,
         label: str,
         *,
-        decoder: Optional[Callable[[Any], T]] = None,
+        decoder: Optional[Callable[[Any], Any]] = None,
     ) -> List[NeighborNode[Any]]:
-        """Follow every incoming-neighbor page of `node_id` and hydrate each neighbor's
-        decoded node payload, with bounded concurrency.
-        """
-        return await self._hydrate_neighbors("in", tenant_id, graph, node_id, label, decoder)
+        """The incoming counterpart of `get_outgoing_neighbor_nodes`. Unbounded likewise."""
+        return await self._walk_neighbors("in", tenant_id, graph, node_id, label, decoder)
 
-    async def _hydrate_neighbors(
+    async def _get_node(
+        self, tenant_id: str, graph: str, node_id: str, operation: str, context: str
+    ) -> Any:
+        _logger.debug(
+            "loading graph node tenant_id=%r graph=%r node_id=%r", tenant_id, graph, node_id
+        )
+        response = await self._unary(
+            operation,
+            self._graph.GetNode,
+            pb.GetNodeRequest(tenant_id=tenant_id, graph=graph, node_id=node_id),
+        )
+        return _decode_json(response.json, context)
+
+    async def _fetch_neighbor_nodes(
+        self,
+        tenant_id: str,
+        graph: str,
+        neighbors: List[Neighbor],
+        decoder: Optional[Callable[[Any], Any]],
+    ) -> List[NeighborNode[Any]]:
+        _logger.debug(
+            "loading neighbor nodes tenant_id=%r graph=%r neighbor_count=%d",
+            tenant_id,
+            graph,
+            len(neighbors),
+        )
+
+        async def worker(neighbor: Neighbor) -> NeighborNode[Any]:
+            value = await self._get_node(
+                tenant_id,
+                graph,
+                neighbor.node_id,
+                "failed to get neighbor node",
+                "neighbor node json",
+            )
+            return NeighborNode(
+                node_id=neighbor.node_id,
+                edge_id=neighbor.edge_id,
+                value=decoder(value) if decoder is not None else value,
+            )
+
+        return await _run_bounded(neighbors, CONCURRENT_REQUESTS, worker)
+
+    async def _walk_neighbors(
         self,
         direction: Literal["out", "in"],
         tenant_id: str,
         graph: str,
         node_id: str,
         label: str,
-        decoder: Optional[Callable[[Any], T]],
+        decoder: Optional[Callable[[Any], Any]],
     ) -> List[NeighborNode[Any]]:
-        from rociadb_sdk.client import CONCURRENT_REQUESTS, _run_bounded
-
         neighbors: List[Neighbor] = []
+        seen: Set[str] = set()
         cursor: Optional[str] = None
         while True:
+            if cursor is not None:
+                seen.add(cursor)
             if direction == "out":
                 page = await self.neighbors_out(
-                    tenant_id,
-                    graph,
-                    node_id,
-                    label,
-                    limit=_NEIGHBOR_HYDRATION_PAGE_SIZE,
-                    cursor=cursor,
+                    tenant_id, graph, node_id, label, _NEIGHBOR_PAGE_SIZE, cursor
                 )
             else:
                 page = await self.neighbors_in(
-                    tenant_id,
-                    graph,
-                    node_id,
-                    label,
-                    limit=_NEIGHBOR_HYDRATION_PAGE_SIZE,
-                    cursor=cursor,
+                    tenant_id, graph, node_id, label, _NEIGHBOR_PAGE_SIZE, cursor
                 )
             neighbors.extend(page.items)
-            next_cursor = _next_pagination_cursor(cursor, page.next_cursor)
-            if next_cursor is None:
+            cursor = _next_pagination_cursor(seen, page.next_cursor)
+            if cursor is None:
                 break
-            cursor = next_cursor
-
-        async def worker(neighbor: Neighbor) -> NeighborNode[Any]:
-            value = await self.get_node(tenant_id, graph, neighbor.node_id)
-            if decoder is not None:
-                value = decoder(value)
-            return NeighborNode(node_id=neighbor.node_id, edge_id=neighbor.edge_id, value=value)
-
-        return await _run_bounded(neighbors, CONCURRENT_REQUESTS, worker)
+        _logger.debug(
+            "walked every neighbor page tenant_id=%r graph=%r node_id=%r label=%r "
+            "neighbor_count=%d",
+            tenant_id,
+            graph,
+            node_id,
+            label,
+            len(neighbors),
+        )
+        return await self._fetch_neighbor_nodes(tenant_id, graph, neighbors, decoder)

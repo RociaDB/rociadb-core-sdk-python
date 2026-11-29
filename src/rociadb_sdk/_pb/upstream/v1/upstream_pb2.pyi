@@ -186,33 +186,39 @@ class QueryDocRequest(_message.Message):
     ) -> None: ...
 
 class FindByFieldResponse(_message.Message):
-    __slots__ = ("json", "page", "total_count")
+    __slots__ = ("json", "page", "total_count", "ids")
     JSON_FIELD_NUMBER: _ClassVar[int]
     PAGE_FIELD_NUMBER: _ClassVar[int]
     TOTAL_COUNT_FIELD_NUMBER: _ClassVar[int]
+    IDS_FIELD_NUMBER: _ClassVar[int]
     json: _containers.RepeatedScalarFieldContainer[bytes]
     page: PageResponse
     total_count: int
+    ids: _containers.RepeatedScalarFieldContainer[str]
     def __init__(
         self,
         json: _Optional[_Iterable[bytes]] = ...,
         page: _Optional[_Union[PageResponse, _Mapping]] = ...,
         total_count: _Optional[int] = ...,
+        ids: _Optional[_Iterable[str]] = ...,
     ) -> None: ...
 
 class ListDocResponse(_message.Message):
-    __slots__ = ("json", "page", "total_count")
+    __slots__ = ("json", "page", "total_count", "ids")
     JSON_FIELD_NUMBER: _ClassVar[int]
     PAGE_FIELD_NUMBER: _ClassVar[int]
     TOTAL_COUNT_FIELD_NUMBER: _ClassVar[int]
+    IDS_FIELD_NUMBER: _ClassVar[int]
     json: _containers.RepeatedScalarFieldContainer[bytes]
     page: PageResponse
     total_count: int
+    ids: _containers.RepeatedScalarFieldContainer[str]
     def __init__(
         self,
         json: _Optional[_Iterable[bytes]] = ...,
         page: _Optional[_Union[PageResponse, _Mapping]] = ...,
         total_count: _Optional[int] = ...,
+        ids: _Optional[_Iterable[str]] = ...,
     ) -> None: ...
 
 class ListCollectionsRequest(_message.Message):
@@ -362,18 +368,21 @@ class ListTenantsResponse(_message.Message):
     ) -> None: ...
 
 class QueryDocResponse(_message.Message):
-    __slots__ = ("json", "page", "total_count")
+    __slots__ = ("json", "page", "total_count", "ids")
     JSON_FIELD_NUMBER: _ClassVar[int]
     PAGE_FIELD_NUMBER: _ClassVar[int]
     TOTAL_COUNT_FIELD_NUMBER: _ClassVar[int]
+    IDS_FIELD_NUMBER: _ClassVar[int]
     json: _containers.RepeatedScalarFieldContainer[bytes]
     page: PageResponse
     total_count: int
+    ids: _containers.RepeatedScalarFieldContainer[str]
     def __init__(
         self,
         json: _Optional[_Iterable[bytes]] = ...,
         page: _Optional[_Union[PageResponse, _Mapping]] = ...,
         total_count: _Optional[int] = ...,
+        ids: _Optional[_Iterable[str]] = ...,
     ) -> None: ...
 
 class PutNodeRequest(_message.Message):
@@ -444,6 +453,38 @@ class AddEdgeRequest(_message.Message):
         label: _Optional[str] = ...,
         json: _Optional[bytes] = ...,
         request_id: _Optional[str] = ...,
+        **kwargs,
+    ) -> None: ...
+
+class GetEdgeRequest(_message.Message):
+    __slots__ = ("tenant_id", "graph", "edge_id")
+    TENANT_ID_FIELD_NUMBER: _ClassVar[int]
+    GRAPH_FIELD_NUMBER: _ClassVar[int]
+    EDGE_ID_FIELD_NUMBER: _ClassVar[int]
+    tenant_id: str
+    graph: str
+    edge_id: str
+    def __init__(
+        self,
+        tenant_id: _Optional[str] = ...,
+        graph: _Optional[str] = ...,
+        edge_id: _Optional[str] = ...,
+    ) -> None: ...
+
+class GetEdgeResponse(_message.Message):
+    __slots__ = ("to", "label", "json")
+    FROM_FIELD_NUMBER: _ClassVar[int]
+    TO_FIELD_NUMBER: _ClassVar[int]
+    LABEL_FIELD_NUMBER: _ClassVar[int]
+    JSON_FIELD_NUMBER: _ClassVar[int]
+    to: str
+    label: str
+    json: bytes
+    def __init__(
+        self,
+        to: _Optional[str] = ...,
+        label: _Optional[str] = ...,
+        json: _Optional[bytes] = ...,
         **kwargs,
     ) -> None: ...
 
@@ -548,6 +589,8 @@ class UploadRequest(_message.Message):
         "checksum",
         "chunk",
         "request_id",
+        "created_at",
+        "updated_at",
     )
     TENANT_ID_FIELD_NUMBER: _ClassVar[int]
     BUCKET_FIELD_NUMBER: _ClassVar[int]
@@ -557,6 +600,8 @@ class UploadRequest(_message.Message):
     CHECKSUM_FIELD_NUMBER: _ClassVar[int]
     CHUNK_FIELD_NUMBER: _ClassVar[int]
     REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    CREATED_AT_FIELD_NUMBER: _ClassVar[int]
+    UPDATED_AT_FIELD_NUMBER: _ClassVar[int]
     tenant_id: str
     bucket: str
     file_id: str
@@ -565,6 +610,8 @@ class UploadRequest(_message.Message):
     checksum: bytes
     chunk: bytes
     request_id: str
+    created_at: str
+    updated_at: str
     def __init__(
         self,
         tenant_id: _Optional[str] = ...,
@@ -575,6 +622,8 @@ class UploadRequest(_message.Message):
         checksum: _Optional[bytes] = ...,
         chunk: _Optional[bytes] = ...,
         request_id: _Optional[str] = ...,
+        created_at: _Optional[str] = ...,
+        updated_at: _Optional[str] = ...,
     ) -> None: ...
 
 class DownloadRequest(_message.Message):
